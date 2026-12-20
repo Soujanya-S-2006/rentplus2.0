@@ -1,0 +1,27 @@
+@import "leaflet/dist/leaflet.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased;
+  }
+}
+
+.leaflet-container {
+  font-family: 'Inter', system-ui, sans-serif;
+  z-index: 10;
+}
+
+.rp-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.rp-scroll::-webkit-scrollbar-thumb {
+  @apply bg-slate-300 rounded-full;
+}

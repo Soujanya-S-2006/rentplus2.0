@@ -1,0 +1,107 @@
+openapi: 3.0.3
+info:
+  title: RentPlus API
+  version: 1.0.0
+  description: Trust-First Direct Owner-to-Tenant Rental Platform supporting Houses, Apartments, Hostels, PGs, and Lease properties (SQLite edition).
+servers:
+  - url: http://localhost:4000/api/v1
+paths:
+  /auth/register:
+    post:
+      summary: Register tenant or owner with email & password
+  /auth/login:
+    post:
+      summary: Sign in any role with email & password
+  /auth/otp/request:
+    post:
+      summary: Request 6-digit sandbox OTP (stored hashed in SQLite)
+  /auth/otp/verify:
+    post:
+      summary: Verify OTP and receive JWT access + refresh tokens
+  /auth/me:
+    get:
+      summary: Get authenticated user and profile
+  /owners/me/identity-verification:
+    post:
+      summary: Submit sandbox eKYC with explicit DPDP Act 2023 consent
+  /search/properties:
+    get:
+      summary: Search published houses, apartments, studios, hostels, PGs, and lease listings with filters & geo distance
+  /properties:
+    post:
+      summary: Create draft property listing (owner)
+  /properties/{id}:
+    get:
+      summary: Get hydrated property details, photos, virtual tour, trust breakdown, fair-rent estimate, QR & Google Maps links
+    patch:
+      summary: Update listing with optimistic locking (version)
+    delete:
+      summary: Soft-delete listing
+  /properties/{id}/images:
+    post:
+      summary: Upload property photos with room labels
+  /properties/{id}/ownership-documents:
+    post:
+      summary: Upload private ownership proof document
+  /properties/{id}/submit:
+    post:
+      summary: Run duplicate screening, fair-rent estimate & submit for verification/publish
+  /properties/{id}/availability:
+    post:
+      summary: Owner confirms still_available, rented, or unpublish
+  /properties/{id}/qr:
+    get:
+      summary: Get live QR JSON/SVG or download PNG/SVG
+  /p/{publicToken}:
+    get:
+      summary: Public live QR verification endpoint
+  /properties/{id}/ratings:
+    get:
+      summary: List ratings, average & star breakdown
+    post:
+      summary: Submit or update 1-5 star rating & review
+  /properties/{id}/comments:
+    get:
+      summary: List threaded public comments/Q&A
+    post:
+      summary: Post comment or reply
+  /chat/threads:
+    get:
+      summary: List user chat threads with unread counts
+    post:
+      summary: Open or fetch Owner–Tenant chat thread for a property
+  /chat/threads/{threadId}/messages:
+    get:
+      summary: Read thread messages (marks incoming read)
+    post:
+      summary: Send a chat message
+  /properties/{id}/tours:
+    post:
+      summary: Schedule an in-person or video house tour
+  /tours:
+    get:
+      summary: List role-scoped house tour bookings
+  /tours/{id}:
+    patch:
+      summary: Owner confirm/decline or tenant cancel tour
+  /copilot/chat:
+    post:
+      summary: SQLite-grounded RentPlus AI Copilot assistant
+  /admin/dashboard/stats:
+    get:
+      summary: Admin analytics KPIs and chart series
+  /admin/verifications:
+    get:
+      summary: Owner & property verification queues
+  /admin/duplicates:
+    get:
+      summary: Flagged duplicate review queue
+  /admin/reports:
+    get:
+      summary: Tenant report moderation queue
+  /admin/models:
+    get:
+      summary: Fair-rent & duplicate model metrics + FastAPI health
+  /admin/audit-logs:
+    get:
+      summary: Filterable audit log viewer

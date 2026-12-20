@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+apps/api/data/
+apps/api/uploads/public/*
+apps/api/uploads/private/*
+!apps/api/uploads/public/.gitkeep
+!apps/api/uploads/private/.gitkeep
+apps/ai-service/__pycache__/
+apps/ai-service/*.pkl
+apps/ai-service/.venv/
+.DS_Store
+*.log

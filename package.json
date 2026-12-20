@@ -1,0 +1,17 @@
+{
+  "name": "rentplus-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RentPlus — Trust-First Direct Owner-to-Tenant Rental Platform (Houses, Apartments, Hostels, PGs & Lease)",
+  "scripts": {
+    "install:all": "npm --prefix apps/api install && npm --prefix apps/web install",
+    "dev:api": "npm --prefix apps/api run dev",
+    "dev:web": "npm --prefix apps/web run dev",
+    "build:api": "npm --prefix apps/api run build",
+    "build:web": "npm --prefix apps/web run build",
+    "build": "npm run build:api && npm run build:web",
+    "seed": "npm --prefix apps/api run seed",
+    "start:api": "npm --prefix apps/api run start",
+    "start:ai": "python -m uvicorn main:app --app-dir apps/ai-service --host 127.0.0.1 --port 8000"
+  }
+}
