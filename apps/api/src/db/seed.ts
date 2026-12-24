@@ -1,11 +1,12 @@
 import fs from 'fs';
 import path from 'path';
-import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from './database.js';
 import { config } from '../config.js';
 import { calculateAndSaveTrustScore } from '../modules/trustScore.js';
 import { ensureQrForProperty } from '../modules/qr.js';
+import { hashPassword, hashValue, isPasswordStrong } from '../utils/crypto.js';
 
 function ensureDemoDocument(fileName: string, content: string): string {
   if (!fs.existsSync(config.privateUploadsDir)) {
@@ -29,9 +30,17 @@ export async function runSeed() {
 
   console.log('Seeding RentPlus SQLite database...');
 
-  const adminPass = await bcrypt.hash('Admin@123', 10);
-  const ownerPass = await bcrypt.hash('Owner@123', 10);
-  const tenantPass = await bcrypt.hash('Tenant@123', 10);
+  // Local demo fixtures ONLY — never real verification or real government IDs.
+  // Admin password is never hardcoded: supplied via SEED_ADMIN_PASSWORD or generated randomly for this local database.
+  const adminPlain =
+    process.env.SEED_ADMIN_PASSWORD ||
+    `RpAdmin!${crypto.randomBytes(9).toString('base64url')}`;
+  if (!isPasswordStrong(adminPlain)) {
+    throw new Error('SEED_ADMIN_PASSWORD must be at least 10 chars with uppercase, lowercase, digit and symbol');
+  }
+  const adminPass = await hashPassword(adminPlain);
+  const ownerPass = await hashPassword('Owner@123');
+  const tenantPass = await hashPassword('Tenant@123');
 
   const ids = {
     admin: 'user-admin-01',
@@ -42,10 +51,10 @@ export async function runSeed() {
     tenant2: 'user-tenant-karthik',
   };
 
-  // Users
+  // Users — local demo fixtures; contact timestamps exist only because these are pre-seeded local demo accounts.
   const insertUser = db.prepare(`
-    INSERT INTO users (id, role, name, email, mobile, password_hash, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'active')
+    INSERT INTO users (id, role, name, email, mobile, password_hash, status, email_verified_at, mobile_verified_at, password_changed_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now'), datetime('now'), datetime('now'))
   `);
   insertUser.run(ids.admin, 'admin', 'Meera Krishnan (Admin)', 'admin@rentplus.local', '+919999000001', adminPass);
   insertUser.run(ids.owner1, 'owner', 'Rajesh Kumar', 'rajesh@owner.local', '+919876543210', ownerPass);
@@ -54,14 +63,18 @@ export async function runSeed() {
   insertUser.run(ids.tenant1, 'tenant', 'Ananya Sharma', 'ananya@tenant.local', '+919123456780', tenantPass);
   insertUser.run(ids.tenant2, 'tenant', 'Karthik Rao', 'karthik@tenant.local', '+919123456781', tenantPass);
 
-  // Profiles
+  // Profiles — canonical KYC statuses; demo fixture approvals are labelled as such, not real government verification.
   const insertOwnerProfile = db.prepare(`
-    INSERT INTO owner_profiles (user_id, ekyc_status, ekyc_ref_id, ekyc_verified_at, company_name, bio, response_rate)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO owner_profiles (
+      user_id, ekyc_status, kyc_status, ekyc_ref_id, ekyc_verified_at, kyc_verification_method,
+      kyc_provider, kyc_provider_ref, kyc_submitted_at, kyc_reviewed_at, kyc_reviewed_by,
+      legal_name, address_line1, city, state, pincode, consent_accepted_at,
+      company_name, bio, response_rate
+    ) VALUES (?, ?, ?, ?, ?, 'sandbox_simulated', 'local_demo_fixture', ?, datetime('now', '-30 days'), ?, ?, ?, ?, 'Bengaluru', 'Karnataka', '560038', datetime('now', '-30 days'), ?, ?, ?)
   `);
-  insertOwnerProfile.run(ids.owner1, 'approved', 'MOCK-EKYC-RK2026', new Date(Date.now() - 25 * 86400000).toISOString(), 'Direct Homeowner', 'Verified Bengaluru homeowner offering clean apartments, houses, and long-term leases with zero brokerage.', 98);
-  insertOwnerProfile.run(ids.owner2, 'approved', 'MOCK-EKYC-PN2026', new Date(Date.now() - 18 * 86400000).toISOString(), 'Nair Living Spaces', 'Owner of safe, sunlit PGs, student hostels, and residential units in South Bengaluru.', 96);
-  insertOwnerProfile.run(ids.owner3, 'under_review', 'MOCK-EKYC-SR2026', null, 'Direct Owner', 'First-time RentPlus owner awaiting admin eKYC review.', 90);
+  insertOwnerProfile.run(ids.owner1, 'approved', 'VERIFIED', 'DEMO-KYC-RK2026', new Date(Date.now() - 25 * 86400000).toISOString(), 'DEMO-KYC-RK2026', new Date(Date.now() - 25 * 86400000).toISOString(), ids.admin, 'Rajesh Kumar', '42, 12th Main Road, HAL 2nd Stage, Indiranagar', 'Direct Homeowner', 'Local demo homeowner fixture for Bengaluru apartments, houses, and long-term leases.', 98);
+  insertOwnerProfile.run(ids.owner2, 'approved', 'VERIFIED', 'DEMO-KYC-PN2026', new Date(Date.now() - 18 * 86400000).toISOString(), 'DEMO-KYC-PN2026', new Date(Date.now() - 18 * 86400000).toISOString(), ids.admin, 'Priya Nair', '80, 5th Cross, Koramangala 4th Block', 'Nair Living Spaces', 'Local demo owner fixture for PGs, hostels, and residential units in South Bengaluru.', 96);
+  insertOwnerProfile.run(ids.owner3, 'under_review', 'PENDING', 'DEMO-KYC-SR2026', null, 'DEMO-KYC-SR2026', null, null, 'Suresh Reddy', '12, 3rd Main, BTM Layout', 'Direct Owner', 'Local demo owner fixture awaiting manual admin KYC review.', 90);
 
   db.prepare(`INSERT INTO tenant_profiles (user_id, occupation, preferred_city, preferred_budget_max, preferred_type) VALUES (?, ?, ?, ?, ?)`)
     .run(ids.tenant1, 'Software Engineer', 'Bengaluru', 35000, 'apartment');
@@ -74,14 +87,53 @@ export async function runSeed() {
   insertConsent.run(uuidv4(), ids.owner2, 'identity_verification_kyc');
   insertConsent.run(uuidv4(), ids.owner3, 'identity_verification_kyc');
 
-  // Identity verifications
+  // Legacy identity verification rows (retained for backward compatibility, labelled as local demo fixtures).
   const insertIdVer = db.prepare(`
     INSERT INTO identity_verifications (id, owner_id, provider, reference_id, id_type, status, notes, reviewed_by, reviewed_at)
-    VALUES (?, ?, 'mock', ?, 'pan_aadhaar_masked', ?, ?, ?, ?)
+    VALUES (?, ?, 'local_demo_fixture', ?, 'demo_government_id_placeholder', ?, ?, ?, ?)
   `);
-  insertIdVer.run('idv-01', ids.owner1, 'MOCK-EKYC-RK2026', 'approved', 'Sandbox eKYC approved by admin', ids.admin, new Date(Date.now() - 24 * 86400000).toISOString());
-  insertIdVer.run('idv-02', ids.owner2, 'MOCK-EKYC-PN2026', 'approved', 'Sandbox eKYC approved by admin', ids.admin, new Date(Date.now() - 17 * 86400000).toISOString());
-  insertIdVer.run('idv-03', ids.owner3, 'MOCK-EKYC-SR2026', 'under_review', 'Submitted PAN ending 4821 (Sandbox eKYC). Waiting for admin approval.', null, null);
+  insertIdVer.run('idv-01', ids.owner1, 'DEMO-KYC-RK2026', 'approved', 'Local demo fixture manually approved for workflow testing only; no real ID verified.', ids.admin, new Date(Date.now() - 24 * 86400000).toISOString());
+  insertIdVer.run('idv-02', ids.owner2, 'DEMO-KYC-PN2026', 'approved', 'Local demo fixture manually approved for workflow testing only; no real ID verified.', ids.admin, new Date(Date.now() - 17 * 86400000).toISOString());
+  insertIdVer.run('idv-03', ids.owner3, 'DEMO-KYC-SR2026', 'under_review', 'Local demo fixture awaiting manual admin KYC review; no real ID uploaded.', null, null);
+
+  // Canonical owner KYC records and private demo document placeholders (NEVER real Aadhaar/PAN data).
+  const demoKycDocKey = 'demo-kyc-placeholder.txt';
+  const demoKycDocPath = path.join(config.kycUploadsDir, demoKycDocKey);
+  if (!fs.existsSync(demoKycDocPath)) {
+    fs.writeFileSync(
+      demoKycDocPath,
+      'RENTPLUS LOCAL DEMO FIXTURE\nNOT A REAL IDENTITY OR ADDRESS DOCUMENT\nNo Aadhaar, PAN, passport, or other sensitive personal ID data is stored here.\n',
+      'utf-8'
+    );
+  }
+  const demoKycContent = fs.readFileSync(demoKycDocPath);
+  const demoKycSha = hashValue(demoKycContent.toString('base64'));
+  const insertKyc = db.prepare(`
+    INSERT INTO owner_kyc (
+      id, owner_id, legal_name, contact_email, contact_mobile, address_line1, city, state, pincode,
+      identity_doc_type, verification_method, provider_name, provider_reference, status,
+      consent_accepted_at, submitted_at, reviewed_by, reviewed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'Bengaluru', 'Karnataka', ?, 'other_government_id',
+      'sandbox_simulated', 'local_demo_fixture', ?, ?, datetime('now', '-30 days'), datetime('now', '-30 days'), ?, ?)
+  `);
+  const insertKycDoc = db.prepare(`
+    INSERT INTO kyc_documents (id, kyc_id, owner_id, doc_category, object_key, original_name, mime_type, size_bytes, sha256)
+    VALUES (?, ?, ?, ?, ?, ?, 'text/plain', ?, ?)
+  `);
+  const kycFixtures = [
+    { id: 'kyc-demo-rajesh', owner: ids.owner1, name: 'Rajesh Kumar', email: 'rajesh@owner.local', mobile: '+919876543210', addr: '42, 12th Main Road, HAL 2nd Stage, Indiranagar', pin: '560038', ref: 'DEMO-KYC-RK2026', status: 'VERIFIED', reviewer: ids.admin, reviewedAt: new Date(Date.now() - 25 * 86400000).toISOString() },
+    { id: 'kyc-demo-priya', owner: ids.owner2, name: 'Priya Nair', email: 'priya@owner.local', mobile: '+919876543211', addr: '80, 5th Cross, Koramangala 4th Block', pin: '560034', ref: 'DEMO-KYC-PN2026', status: 'VERIFIED', reviewer: ids.admin, reviewedAt: new Date(Date.now() - 18 * 86400000).toISOString() },
+    { id: 'kyc-demo-suresh', owner: ids.owner3, name: 'Suresh Reddy', email: 'suresh@owner.local', mobile: '+919876543212', addr: '12, 3rd Main, BTM Layout', pin: '560076', ref: 'DEMO-KYC-SR2026', status: 'PENDING', reviewer: null, reviewedAt: null },
+  ];
+  for (const k of kycFixtures) {
+    insertKyc.run(k.id, k.owner, k.name, k.email, k.mobile, k.addr, k.pin, k.ref, k.status, k.reviewer, k.reviewedAt);
+    for (const category of ['identity_proof', 'address_proof', 'ownership_proof']) {
+      insertKycDoc.run(
+        uuidv4(), k.id, k.owner, category, demoKycDocKey,
+        `demo-${category}-placeholder.txt`, demoKycContent.length, demoKycSha
+      );
+    }
+  }
 
   // Model versions
   db.prepare(`
@@ -153,7 +205,7 @@ export async function runSeed() {
       lat: 12.9719,
       lng: 77.6412,
       available_from: '2026-12-25',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'entire',
       gender_preference: 'any',
@@ -203,7 +255,7 @@ export async function runSeed() {
       lat: 12.9250,
       lng: 77.5938,
       available_from: '2027-01-01',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'entire',
       gender_preference: 'any',
@@ -253,7 +305,7 @@ export async function runSeed() {
       lat: 12.9121,
       lng: 77.6446,
       available_from: '2026-12-22',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: fourDaysAgo,
       sharing_type: 'single',
       gender_preference: 'any',
@@ -303,7 +355,7 @@ export async function runSeed() {
       lat: 12.9352,
       lng: 77.6245,
       available_from: '2026-12-20',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'double',
       gender_preference: 'coed',
@@ -353,7 +405,7 @@ export async function runSeed() {
       lat: 12.9279,
       lng: 77.6762,
       available_from: '2026-12-21',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'double',
       gender_preference: 'female',
@@ -403,7 +455,7 @@ export async function runSeed() {
       lat: 12.9166,
       lng: 77.6101,
       available_from: '2026-12-20',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'double',
       gender_preference: 'male',
@@ -453,7 +505,7 @@ export async function runSeed() {
       lat: 12.8452,
       lng: 77.6602,
       available_from: '2026-12-20',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: fourDaysAgo,
       sharing_type: 'triple',
       gender_preference: 'coed',
@@ -503,7 +555,7 @@ export async function runSeed() {
       lat: 12.9698,
       lng: 77.7499,
       available_from: '2027-01-05',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'entire',
       gender_preference: 'any',
@@ -553,7 +605,7 @@ export async function runSeed() {
       lat: 13.0358,
       lng: 77.5970,
       available_from: '2027-01-10',
-      status: 'published',
+      status: 'APPROVED',
       last_confirmed_at: twoDaysAgo,
       sharing_type: 'entire',
       gender_preference: 'any',
@@ -654,7 +706,7 @@ export async function runSeed() {
       lat: 12.9063,
       lng: 77.5857,
       available_from: '2027-01-01',
-      status: 'pending_verification',
+      status: 'PENDING_VERIFICATION',
       last_confirmed_at: nowIso,
       sharing_type: 'entire',
       gender_preference: 'any',
@@ -731,17 +783,31 @@ export async function runSeed() {
       insertImg.run(uuidv4(), p.id, img.url, img.url, img.caption, img.room_label, idx, idx === 0 ? 1 : 0, img.phash);
     });
 
-    const isApproved = p.status === 'published' || p.status === 'pending_duplicate_review';
+    const isApproved = p.status === 'APPROVED';
     const docId = `doc-${p.id}`;
-    insertDoc.run(docId, p.id, p.owner_id, demoDocKey, isApproved ? 'approved' : 'pending');
+    insertDoc.run(docId, p.id, p.owner_id, demoDocKey, isApproved ? 'APPROVED' : 'PENDING');
     insertOwnership.run(
       `ownv-${p.id}`,
       p.id,
       p.owner_id,
       docId,
-      isApproved ? 'approved' : 'pending',
+      isApproved ? 'APPROVED' : 'PENDING',
       isApproved ? ids.admin : null,
       isApproved ? twoDaysAgo : null
+    );
+
+    db.prepare(`
+      INSERT INTO property_verifications (
+        id, property_id, owner_id, property_address, property_type, representative_name,
+        representative_email, representative_mobile, document_ids_json, photo_count,
+        status, submitted_at, reviewed_by, reviewed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '-10 days'), ?, ?)
+    `).run(
+      `pv-demo-${p.id}`, p.id, p.owner_id, p.address, p.property_type,
+      p.owner_id === ids.owner1 ? 'Rajesh Kumar' : p.owner_id === ids.owner2 ? 'Priya Nair' : 'Suresh Reddy',
+      p.owner_id === ids.owner1 ? 'rajesh@owner.local' : p.owner_id === ids.owner2 ? 'priya@owner.local' : 'suresh@owner.local',
+      null, JSON.stringify([docId]), p.images.length,
+      isApproved ? 'APPROVED' : 'PENDING_VERIFICATION', isApproved ? ids.admin : null, isApproved ? twoDaysAgo : null
     );
 
     // Fair rent estimate
@@ -779,12 +845,12 @@ export async function runSeed() {
 
     // Trust Score & QR
     calculateAndSaveTrustScore(p.id, 'initial_seed');
-    if (p.status === 'published') {
+    if (p.status === 'APPROVED') {
       ensureQrForProperty(p.id);
     }
 
     // Availability check
-    if (p.status === 'published') {
+    if (p.status === 'APPROVED') {
       db.prepare(`
         INSERT INTO availability_checks (id, property_id, owner_id, response, due_at, responded_at, notes)
         VALUES (?, ?, ?, 'still_available', ?, ?, 'Confirmed via owner dashboard')
@@ -878,6 +944,10 @@ export async function runSeed() {
   `).run(uuidv4(), ids.admin, JSON.stringify({ properties: properties.length, note: 'SQLite pilot database seeded' }));
 
   console.log(`Seed complete! Loaded ${properties.length} properties across houses, apartments, studios, hostels, PGs, and lease listings.`);
+  console.log('LOCAL DEMO ADMIN CREDENTIAL (generated for this seed only — not stored in source):');
+  console.log(`  admin@rentplus.local / ${adminPlain}`);
+  console.log('Local demo tenant/owner: ananya@tenant.local / Tenant@123, rajesh@owner.local / Owner@123');
+  console.log('Demo data only: no real email/SMS verification, government ID check, or Aadhaar/PAN data is used.');
 }
 
 // Run when invoked directly via `npm run seed`

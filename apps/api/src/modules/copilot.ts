@@ -94,7 +94,7 @@ export async function handleCopilotQuery(params: {
     const p = db.prepare(`
       SELECT p.*, ts.score as trust_score, ts.factors_json, ts.explanation as trust_explanation,
              re.predicted_rent, re.range_low, re.range_high, re.label as rent_label,
-             u.name as owner_name, op.ekyc_status
+             u.name as owner_name, op.kyc_status
       FROM properties p
       JOIN users u ON u.id = p.owner_id
       LEFT JOIN owner_profiles op ON op.user_id = p.owner_id
@@ -109,7 +109,7 @@ export async function handleCopilotQuery(params: {
       const factors = safeJsonParse<any[]>(p.factors_json, []);
       if (/trust|score|safe|verified|owner/.test(lower)) {
         const topLines = factors.map((f) => `• **${f.label}:** ${f.points}/${f.weight} pts — ${f.explanation}`).join('\n');
-        reply = `**${p.title}** has a **Trust Score of ${p.trust_score ?? 0}/100**.\n\n${p.trust_explanation || ''}\n\n${topLines}\n\nOwner **${p.owner_name}** identity status: **${p.ekyc_status || 'pending'}** (Sandbox eKYC).`;
+        reply = `**${p.title}** has a **Trust Score of ${p.trust_score ?? 0}/100**.\n\n${p.trust_explanation || ''}\n\n${topLines}\n\nOwner **${p.owner_name}** KYC status: **${p.kyc_status || 'NOT_SUBMITTED'}** (manual admin review).`;
       } else if (/fair|rent|price|worth|deposit/.test(lower)) {
         const labelMap: Record<string, string> = {
           below_market: 'Below Market (Great Value)',
@@ -174,7 +174,7 @@ export async function handleCopilotQuery(params: {
     const wantsFemale = /female|girls|women|ladies/.test(lower);
     const wantsMale = /male|boys|gents|men/.test(lower);
 
-    const where: string[] = [`p.status = 'published'`, `p.deleted_at IS NULL`];
+    const where: string[] = [`p.status = 'APPROVED'`, `p.deleted_at IS NULL`];
     const bindings: any[] = [];
 
     if (types.length > 0) {
@@ -247,7 +247,7 @@ export async function handleCopilotQuery(params: {
                (SELECT url FROM property_images WHERE property_id = p.id ORDER BY is_cover DESC, sort_order ASC LIMIT 1) as cover_url
         FROM properties p
         LEFT JOIN trust_scores ts ON ts.property_id = p.id
-        WHERE p.status = 'published' AND p.deleted_at IS NULL
+        WHERE p.status = 'APPROVED' AND p.deleted_at IS NULL
         ORDER BY COALESCE(ts.score, 0) DESC LIMIT 3
       `).all() as any[];
       matchedProperties = topRows;

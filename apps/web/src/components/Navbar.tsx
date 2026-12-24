@@ -215,7 +215,10 @@ export default function Navbar({ onOpenQrScanner }: { onOpenQrScanner: () => voi
               </button>
             </>
           ) : (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-3">
+              <Link to="/admin/login" className="hidden sm:inline text-xs font-medium text-slate-500 hover:text-slate-800">
+                Admin
+              </Link>
               <Link
                 to="/auth"
                 className="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold hover:bg-brand-700 transition-colors shadow-sm"
@@ -245,6 +248,9 @@ export default function Navbar({ onOpenQrScanner }: { onOpenQrScanner: () => voi
           <Link to="/search?type=pg" onClick={() => setMenuOpen(false)} className="block px-3 py-2 rounded-lg text-sm font-medium hover:bg-slate-100">PGs & Co-Living</Link>
           <Link to="/search?type=lease" onClick={() => setMenuOpen(false)} className="block px-3 py-2 rounded-lg text-sm font-medium hover:bg-slate-100">Lease Properties</Link>
           <button onClick={() => { setMenuOpen(false); onOpenQrScanner(); }} className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium hover:bg-slate-100">QR Verification Check</button>
+          {!user && (
+            <Link to="/admin/login" onClick={() => setMenuOpen(false)} className="block px-3 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100">Administrator Sign In</Link>
+          )}
           {user && (
             <>
               <div className="border-t border-slate-100 my-2" />

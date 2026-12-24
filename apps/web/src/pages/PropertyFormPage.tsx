@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Save, Upload, FileText, ArrowLeft, Sparkles } from 'lucide-react';
+import { Save, Upload, FileText, ArrowLeft, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { api, getApiError } from '../api/client';
 import { useToast } from '../context/ToastContext';
 import MapPanel from '../components/MapPanel';
@@ -57,7 +57,7 @@ export default function PropertyFormPage() {
   const [photoFiles, setPhotoFiles] = useState<File[]>([]);
   const [photoRoomLabel, setPhotoRoomLabel] = useState('Living Room');
   const [docFile, setDocFile] = useState<File | null>(null);
-  const [docType, setDocType] = useState<'tax_receipt' | 'sale_deed' | 'electricity_bill' | 'lease_agreement'>('tax_receipt');
+  const [docType, setDocType] = useState<'tax_receipt' | 'sale_deed' | 'electricity_bill' | 'lease_agreement' | 'authorization_letter'>('tax_receipt');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -163,9 +163,9 @@ export default function PropertyFormPage() {
 
       if (targetId && submitForReview) {
         const subRes = await api.post(`/properties/${targetId}/submit`);
-        toast.success(`Submitted! Status: ${subRes.data.data.status.replace(/_/g, ' ')}`);
+        toast.success(subRes.data.data.message || `Submitted for admin review (${subRes.data.data.status}).`);
       } else {
-        toast.success(isEdit ? 'Property updated!' : 'Draft saved!');
+        toast.success(isEdit ? 'Property updated! Material edits require admin re-approval.' : 'Draft saved! Your listing is not public until approved by an administrator.');
       }
       navigate('/owner/dashboard');
     } catch (err) {
@@ -182,9 +182,17 @@ export default function PropertyFormPage() {
           <ArrowLeft className="w-4 h-4" />
         </button>
         <div>
-          <h1 className="text-2xl font-extrabold text-slate-900">{isEdit ? 'Edit Listing' : 'Create Verified Property Listing'}</h1>
+          <h1 className="text-2xl font-extrabold text-slate-900">{isEdit ? 'Edit Listing' : 'Create Property Listing'}</h1>
           <p className="text-sm text-slate-500">Supports Houses, Apartments, Villas, Studios, Hostels, PGs & Lease properties.</p>
         </div>
+      </div>
+
+      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
+        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+        <p>
+          Saving creates a private <strong>DRAFT</strong>. Only an administrator can approve a listing for public visibility, and only after your owner KYC is <strong>VERIFIED</strong>.
+          Editing material fields of an approved listing returns it to the admin approval queue.
+        </p>
       </div>
 
       <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-card space-y-6">
@@ -388,6 +396,7 @@ export default function PropertyFormPage() {
               <option value="sale_deed">Sale Deed</option>
               <option value="electricity_bill">Electricity Bill</option>
               <option value="lease_agreement">Lease Authorization</option>
+              <option value="authorization_letter">Rental Authorization Letter</option>
             </select>
             <input
               type="file"
@@ -415,7 +424,7 @@ export default function PropertyFormPage() {
             onClick={() => handleSave(true)}
             className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm disabled:opacity-50"
           >
-            <Sparkles className="w-4 h-4" /> {saving ? 'Saving & Screening…' : 'Save & Submit for AI Verification'}
+            <ShieldCheck className="w-4 h-4" /> {saving ? 'Saving & Submitting…' : 'Save & Submit for Admin Review'}
           </button>
         </div>
       </div>

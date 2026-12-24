@@ -1,11 +1,11 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { api } from '../api/client';
+import { api, getCsrfToken } from '../api/client';
 import { User } from '../types';
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  loginWithSession: (accessToken: string, refreshToken: string, user: User) => void;
+  loginWithSession: (user: User) => void;
   refreshUser: () => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -23,18 +23,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshUser = useCallback(async () => {
-    const token = localStorage.getItem('rp_access_token');
-    if (!token) {
-      setUser(null);
-      setLoading(false);
-      return;
-    }
     try {
-      const res = await api.get('/auth/me');
+      const res = await api.get('/auth/me', { _skipRefresh: true } as any);
       setUser(res.data.data);
     } catch {
-      localStorage.removeItem('rp_access_token');
-      localStorage.removeItem('rp_refresh_token');
       setUser(null);
     } finally {
       setLoading(false);
@@ -43,23 +35,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshUser();
+    const onExpired = () => setUser(null);
+    window.addEventListener('rp:session-expired', onExpired);
+    return () => window.removeEventListener('rp:session-expired', onExpired);
   }, [refreshUser]);
 
-  const loginWithSession = (accessToken: string, refreshToken: string, nextUser: User) => {
-    localStorage.setItem('rp_access_token', accessToken);
-    localStorage.setItem('rp_refresh_token', refreshToken);
+  // Tokens live in HttpOnly cookies; only the CSRF double-submit cookie is readable by JS.
+  const loginWithSession = (nextUser: User) => {
     setUser(nextUser);
   };
 
   const logout = async () => {
-    const refreshToken = localStorage.getItem('rp_refresh_token');
     try {
-      if (refreshToken) await api.post('/auth/logout', { refreshToken });
+      if (getCsrfToken()) await api.post('/auth/logout', {});
     } catch {
       // ignore logout error
     }
-    localStorage.removeItem('rp_access_token');
-    localStorage.removeItem('rp_refresh_token');
     setUser(null);
   };
 

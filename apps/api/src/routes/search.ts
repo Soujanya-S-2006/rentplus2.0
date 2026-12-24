@@ -32,7 +32,13 @@ router.get('/properties', (req, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const limit = Math.min(50, Math.max(1, Number(req.query.limit || 24)));
 
-  const where: string[] = [`p.status = 'published'`, `p.deleted_at IS NULL`];
+  // Public search NEVER returns anything except admin-approved listings of KYC-verified, active owners.
+  const where: string[] = [
+    `p.status = 'APPROVED'`,
+    `p.deleted_at IS NULL`,
+    `op.kyc_status = 'VERIFIED'`,
+    `u.status = 'active' AND u.deleted_at IS NULL`,
+  ];
   const params: any[] = [];
 
   if (q) {
@@ -73,7 +79,7 @@ router.get('/properties', (req, res) => {
     where.push(`p.meals_included = 1`);
   }
   if (verifiedOnly) {
-    where.push(`op.ekyc_status = 'approved'`);
+    where.push(`op.kyc_status = 'VERIFIED'`);
   }
   if (minRent !== null && !Number.isNaN(minRent)) {
     where.push(`p.rent >= ?`);
@@ -96,6 +102,7 @@ router.get('/properties', (req, res) => {
     SELECT p.*,
            u.name as owner_name,
            op.ekyc_status as owner_ekyc_status,
+           op.kyc_status as owner_kyc_status,
            ts.score as trust_score,
            ts.explanation as trust_explanation,
            re.predicted_rent, re.range_low, re.range_high, re.label as rent_label,
@@ -126,7 +133,7 @@ router.get('/properties', (req, res) => {
         virtual_tour_rooms,
         meals_included: Boolean(r.meals_included),
         attached_bathroom: Boolean(r.attached_bathroom),
-        owner_verified: r.owner_ekyc_status === 'approved',
+        owner_verified: r.owner_kyc_status === 'VERIFIED',
         distance_m,
         ...buildGoogleMapsLinks(r.lat, r.lng, r.address),
       };
@@ -174,7 +181,7 @@ router.get('/localities', (req, res) => {
   const rows = db.prepare(`
     SELECT locality, city, COUNT(*) as count, ROUND(AVG(lat), 4) as lat, ROUND(AVG(lng), 4) as lng
     FROM properties
-    WHERE status = 'published' AND deleted_at IS NULL
+    WHERE status = 'APPROVED' AND deleted_at IS NULL
       AND (LOWER(locality) LIKE ? OR LOWER(city) LIKE ?)
     GROUP BY locality, city
     ORDER BY count DESC

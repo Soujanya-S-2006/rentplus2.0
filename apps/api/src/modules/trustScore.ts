@@ -36,24 +36,24 @@ export function calculateAndSaveTrustScore(propertyId: string, triggerEvent = 'm
   const factors: TrustFactor[] = [];
 
   // 1. Owner identity verified (25)
-  const ekycApproved = ownerProfile?.ekyc_status === 'approved';
-  const ekycPending = ownerProfile?.ekyc_status === 'under_review';
+  const ekycApproved = ownerProfile?.kyc_status === 'VERIFIED';
+  const ekycPending = ownerProfile?.kyc_status === 'PENDING' || ownerProfile?.kyc_status === 'UNDER_REVIEW';
   factors.push({
     key: 'owner_identity',
-    label: 'Owner Identity Verified',
+    label: 'Owner KYC Verified',
     weight: 25,
     points: ekycApproved ? 25 : ekycPending ? 10 : 0,
     status: ekycApproved ? 'good' : ekycPending ? 'warn' : 'bad',
     explanation: ekycApproved
-      ? 'Owner completed identity verification via RentPlus eKYC sandbox adapter and was approved.'
+      ? 'Owner KYC documents were reviewed and approved by a RentPlus administrator (manual review, not government database verification).'
       : ekycPending
-        ? 'Owner identity verification is currently under admin review.'
-        : 'Owner identity verification is not yet approved.',
+        ? 'Owner KYC is currently under manual admin review.'
+        : 'Owner KYC is not yet verified by an administrator.',
   });
 
   // 2. Ownership proof approved (25)
-  const ownerProofApproved = ownership?.status === 'approved';
-  const ownerProofPending = ownership?.status === 'under_review' || ownership?.status === 'pending';
+  const ownerProofApproved = ownership?.status === 'APPROVED' || ownership?.status === 'approved';
+  const ownerProofPending = ['UNDER_REVIEW', 'PENDING', 'under_review', 'pending'].includes(ownership?.status);
   factors.push({
     key: 'ownership_proof',
     label: 'Ownership Proof Approved',

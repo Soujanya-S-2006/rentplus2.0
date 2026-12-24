@@ -1,107 +1,810 @@
 openapi: 3.0.3
 info:
-  title: RentPlus API
-  version: 1.0.0
-  description: Trust-First Direct Owner-to-Tenant Rental Platform supporting Houses, Apartments, Hostels, PGs, and Lease properties (SQLite edition).
+  title: RentPlus 2.0 API
+  version: 2.0.0
+  description: |
+    Trust-First Direct Owner-to-Tenant Rental Platform (Express + TypeScript + SQLite).
+
+    ## Authentication
+    Cookie-based sessions are issued on login/registration/refresh:
+    `rp_access` (HttpOnly JWT, 15m), `rp_refresh` (HttpOnly rotating JWT, 7d),
+    `rp_csrf` (readable CSRF double-submit token). Send `x-csrf-token` on all
+    cookie-authenticated state-changing requests. Bearer access tokens
+    (`Authorization: Bearer <accessToken>`) are also accepted.
+
+    ## Roles
+    `tenant`, `owner`, `admin`. Roles are always read from the database user row,
+    never trusted from the client or JWT alone. There is no public admin registration;
+    admins sign in only via `/auth/admin/login` and are provisioned via CLI or by an
+    existing admin.
+
+    ## Envelope
+    Successful responses are `{ "success": true, "data": ..., "error": null }`.
+    Errors are `{ "success": false, "data": null, "error": { "code": "...", "message": "...", "details"?: ... } }`.
+  contact:
+    name: RentPlus 2.0
 servers:
   - url: http://localhost:4000/api/v1
+    description: Local development
+tags:
+  - name: Auth
+  - name: Owner KYC
+  - name: Properties
+  - name: Search
+  - name: Social
+  - name: Admin
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: rp_access
+    csrfToken:
+      type: apiKey
+      in: header
+      name: x-csrf-token
+  schemas:
+    ApiResponse:
+      type: object
+      required: [success, data, error]
+      properties:
+        success: { type: boolean }
+        data: {}
+        error:
+          nullable: true
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: {}
+    ApiError:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        data: { nullable: true }
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: FORBIDDEN }
+            message: { type: string }
+            details: {}
+    Session:
+      type: object
+      properties:
+        accessToken: { type: string, description: 'Also set as rp_access HttpOnly cookie' }
+        refreshToken: { type: string, description: 'Also set as rp_refresh HttpOnly cookie' }
+        csrfToken: { type: string, description: 'Also set as rp_csrf cookie; echo in x-csrf-token' }
+        sessionId: { type: string, format: uuid }
+        familyId: { type: string, format: uuid }
+        user: { $ref: '#/components/schemas/User' }
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [tenant, owner, admin] }
+        name: { type: string }
+        email: { type: string, nullable: true }
+        mobile: { type: string, nullable: true }
+        status: { type: string, enum: [active, suspended, deleted] }
+        email_verified: { type: boolean }
+        mobile_verified: { type: boolean }
+        mfa_enabled: { type: boolean }
+        kyc_status: { type: string, nullable: true }
+    KycStatus:
+      type: string
+      enum: [NOT_SUBMITTED, PENDING, UNDER_REVIEW, VERIFIED, REJECTED, RESUBMISSION_REQUIRED]
+    PropertyStatus:
+      type: string
+      enum: [DRAFT, PENDING_VERIFICATION, UNDER_REVIEW, APPROVED, REJECTED, SUSPENDED, RENTED, UNPUBLISHED]
+    RegisterRequest:
+      type: object
+      required: [name, email, mobile, password, consent_accepted]
+      properties:
+        name: { type: string, minLength: 2 }
+        email: { type: string, format: email }
+        mobile: { type: string, pattern: '^\+?[0-9]{10,13}$' }
+        password: { type: string, minLength: 10, description: 'Uppercase, lowercase, number and special character required' }
+        consent_accepted: { type: boolean, enum: [true] }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+        totp: { type: string, description: '6-digit TOTP code, required when admin MFA is enabled' }
+    DecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string }
+        reason: { type: string, maxLength: 500, description: 'Required (>= 5 chars) for rejection/resubmission/suspension' }
+
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+
 paths:
+  # ------------------------------- AUTH -------------------------------
+  /auth/register/tenant:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Register a tenant (never admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201': { description: 'Created; returns session and sandbox verification artifacts', content: { application/json: { schema: { $ref: '#/components/schemas/ApiResponse' } } } }
+        '400': { description: 'Validation error', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
+        '429': { description: 'Rate limited' }
+  /auth/register/owner:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Register an owner (never admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201': { description: 'Created; returns session and sandbox verification artifacts' }
+        '400': { description: 'Validation error' }
+        '429': { description: 'Rate limited' }
   /auth/register:
     post:
-      summary: Register tenant or owner with email & password
+      tags: [Auth]
+      security: []
+      deprecated: true
+      summary: Legacy registration path — rejects role=admin with 400 INVALID_ROLE
+      responses:
+        '400': { description: 'INVALID_ROLE' }
   /auth/login:
     post:
-      summary: Sign in any role with email & password
+      tags: [Auth]
+      security: []
+      summary: Tenant or owner password login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { description: 'Session issued', content: { application/json: { schema: { $ref: '#/components/schemas/Session' } } } }
+        '401': { description: 'Invalid credentials (admin login required for admins)' }
+        '423': { description: 'ACCOUNT_LOCKED after 5 failed attempts (15 minutes)' }
+        '429': { description: 'Rate limited' }
+  /auth/admin/login:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Admin-only password login with optional TOTP MFA
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { description: 'Admin session issued' }
+        '401': { description: 'Invalid credentials or MFA_REQUIRED / MFA_INVALID' }
+        '423': { description: 'ACCOUNT_LOCKED' }
+        '429': { description: 'Rate limited' }
   /auth/otp/request:
     post:
-      summary: Request 6-digit sandbox OTP (stored hashed in SQLite)
+      tags: [Auth]
+      security: []
+      summary: Request a 6-digit sandbox mobile OTP
+      responses:
+        '200': { description: 'OTP dispatched (dev_otp only when sandbox adapters enabled)' }
+        '429': { description: 'Rate limited' }
   /auth/otp/verify:
     post:
-      summary: Verify OTP and receive JWT access + refresh tokens
+      tags: [Auth]
+      security: []
+      summary: Verify mobile OTP and issue session
+      responses:
+        '200': { description: 'Session issued' }
+        '400': { description: 'Invalid or expired OTP' }
+  /auth/email/verify:
+    get:
+      tags: [Auth]
+      security: []
+      summary: Verify email via token in query string
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 'Email verified' }
+        '400': { description: 'Invalid or expired token' }
+    post:
+      tags: [Auth]
+      security: []
+      summary: Verify email via token in JSON body
+      responses:
+        '200': { description: 'Email verified' }
+        '400': { description: 'Invalid or expired token' }
+  /auth/email/resend:
+    post:
+      tags: [Auth]
+      summary: Resend email verification link (authenticated)
+      responses:
+        '200': { description: 'Verification link dispatched' }
+  /auth/password/forgot:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Request single-use password reset token (30-minute TTL)
+      responses:
+        '200': { description: 'Generic response; dev link in sandbox mode' }
+        '429': { description: 'Rate limited' }
+  /auth/password/reset:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Reset password with single-use token; revokes all sessions
+      responses:
+        '200': { description: 'Password changed and all sessions revoked' }
+        '400': { description: 'TOKEN_INVALID or weak password' }
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      security: []
+      summary: Rotate refresh token and issue fresh access token (reuse detection)
+      description: Requires rp_refresh cookie and x-csrf-token header, or refreshToken in body.
+      responses:
+        '200': { description: 'Rotated session' }
+        '401': { description: 'REFRESH_REUSE or invalid token' }
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current session and clear cookies
+      responses:
+        '200': { description: 'Logged out' }
   /auth/me:
     get:
-      summary: Get authenticated user and profile
+      tags: [Auth]
+      summary: Current authenticated user and profile
+      responses:
+        '200': { description: 'User object' }
+        '401': { description: 'Unauthenticated or SESSION_REVOKED' }
+  /auth/admin/mfa/setup:
+    post:
+      tags: [Auth]
+      summary: Generate TOTP secret and otpauth URI (admin only)
+      responses:
+        '200': { description: 'Secret and provisioning URI' }
+  /auth/admin/mfa/enable:
+    post:
+      tags: [Auth]
+      summary: Enable admin MFA with a valid TOTP code
+      responses:
+        '200': { description: 'MFA enabled' }
+        '400': { description: 'Invalid TOTP' }
+  /auth/admin/mfa/disable:
+    post:
+      tags: [Auth]
+      summary: Disable admin MFA with a valid TOTP code
+      responses:
+        '200': { description: 'MFA disabled' }
+
+  # ---------------------------- OWNER KYC -----------------------------
+  /owners/kyc/submit:
+    post:
+      tags: [Owner KYC]
+      summary: Submit manual-review owner KYC (owner with verified email & mobile)
+      description: |
+        multipart/form-data with legal_name, contact_email, contact_mobile,
+        address_line1, city, state, pincode, identity_doc_type, consent_accepted=true,
+        verification_method=manual_review, and private files identity_proof,
+        address_proof, ownership_proof (PDF/JPEG/PNG <= 8 MB, magic-byte checked).
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [legal_name, contact_email, contact_mobile, address_line1, city, state, pincode, identity_doc_type, consent_accepted, identity_proof, address_proof, ownership_proof]
+              properties:
+                legal_name: { type: string }
+                contact_email: { type: string, format: email }
+                contact_mobile: { type: string }
+                address_line1: { type: string }
+                city: { type: string }
+                state: { type: string }
+                pincode: { type: string }
+                identity_doc_type: { type: string, enum: [passport, drivers_license, voter_id] }
+                consent_accepted: { type: string, enum: ['true'] }
+                verification_method: { type: string, enum: [manual_review] }
+                identity_proof: { type: string, format: binary }
+                address_proof: { type: string, format: binary }
+                ownership_proof: { type: string, format: binary }
+      responses:
+        '201': { description: 'KYC queued as PENDING for manual admin review' }
+        '400': { description: 'Validation, consent, or INVALID_FILE_CONTENT' }
+        '403': { description: 'Contact details unverified or non-owner role' }
+  /owners/kyc/status:
+    get:
+      tags: [Owner KYC]
+      summary: Owner's KYC status, private document list, consent records and review history
+      responses:
+        '200': { description: 'KYC state' }
+        '403': { description: 'Owner role required' }
+  /owners/kyc/documents/{docId}:
+    delete:
+      tags: [Owner KYC]
+      summary: Delete own private KYC document
+      parameters:
+        - in: path
+          name: docId
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 'Document deleted' }
+        '403': { description: 'Not owner of document' }
+  /owners/kyc/withdraw-consent:
+    post:
+      tags: [Owner KYC]
+      summary: Withdraw KYC consent and delete private KYC documents
+      responses:
+        '200': { description: 'KYC reset to NOT_SUBMITTED' }
+  /owners/me/profile:
+    put:
+      tags: [Owner KYC]
+      summary: Update owner business/contact profile
+      responses:
+        '200': { description: 'Updated' }
   /owners/me/identity-verification:
     post:
-      summary: Submit sandbox eKYC with explicit DPDP Act 2023 consent
-  /search/properties:
+      tags: [Owner KYC]
+      deprecated: true
+      summary: Removed fake eKYC endpoint (returns 410 ENDPOINT_REPLACED)
+      responses:
+        '410': { description: 'ENDPOINT_REPLACED — use /owners/kyc/submit' }
+  /owners/me/verification-status:
     get:
-      summary: Search published houses, apartments, studios, hostels, PGs, and lease listings with filters & geo distance
+      tags: [Owner KYC]
+      summary: Legacy verification status (canonical: /owners/kyc/status)
+      responses:
+        '200': { description: 'Status summary' }
+
+  # ---------------------------- PROPERTIES ----------------------------
   /properties:
     post:
-      summary: Create draft property listing (owner)
+      tags: [Properties]
+      summary: Create a DRAFT property (contact-verified owner only)
+      responses:
+        '201': { description: 'Draft created; never published' }
+        '400': { description: 'Validation error' }
+  /properties/mine:
+    get:
+      tags: [Properties]
+      summary: List the authenticated owner's own listings in all states
+      responses:
+        '200': { description: 'Own listings' }
   /properties/{id}:
     get:
-      summary: Get hydrated property details, photos, virtual tour, trust breakdown, fair-rent estimate, QR & Google Maps links
+      tags: [Properties]
+      summary: Listing detail — public only when APPROVED and owner KYC VERIFIED
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 'Listing detail' }
+        '403': { description: 'FORBIDDEN — not approved / owner not verified' }
     patch:
-      summary: Update listing with optimistic locking (version)
+      tags: [Properties]
+      summary: Edit own listing (status field is server-controlled; optimistic version check)
+      responses:
+        '200': { description: 'Updated' }
+        '403': { description: 'FORBIDDEN — not the owner' }
+        '409': { description: 'VERSION_CONFLICT' }
     delete:
-      summary: Soft-delete listing
+      tags: [Properties]
+      summary: Delete own listing (owner) or any listing (admin)
+      responses:
+        '200': { description: 'Deleted' }
+        '403': { description: 'FORBIDDEN' }
   /properties/{id}/images:
     post:
-      summary: Upload property photos with room labels
+      tags: [Properties]
+      summary: Upload room photos to own listing
+      responses:
+        '201': { description: 'Uploaded' }
+  /properties/{id}/images/{imageId}:
+    delete:
+      tags: [Properties]
+      summary: Delete an image from own listing
+      responses:
+        '200': { description: 'Deleted' }
   /properties/{id}/ownership-documents:
     post:
-      summary: Upload private ownership proof document
+      tags: [Properties]
+      summary: Upload private ownership proof or authorization letter (PDF/JPEG/PNG <= 8 MB)
+      responses:
+        '201': { description: 'Uploaded to private storage' }
+  /properties/{id}/documents/{docId}/sign-url:
+    get:
+      tags: [Properties]
+      summary: Issue short-lived signed URL for own private property document
+      responses:
+        '200': { description: 'Signed URL returned' }
+        '403': { description: 'FORBIDDEN — not owner of listing' }
+  /properties/documents/{docId}/signed:
+    get:
+      tags: [Properties]
+      summary: Download private property document with live session + signed token validation
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 'Document bytes (Cache-Control: private, no-store)' }
+        '401': { description: 'Unauthenticated or invalid/expired token' }
+        '403': { description: 'FORBIDDEN — issuer or actor not authorized' }
   /properties/{id}/submit:
     post:
-      summary: Run duplicate screening, fair-rent estimate & submit for verification/publish
+      tags: [Properties]
+      summary: Submit own listing for ADMIN review only (requires VERIFIED owner, >=1 photo, >=1 doc)
+      responses:
+        '201': { description: 'Queued as PENDING_VERIFICATION' }
+        '403': { description: 'KYC_NOT_VERIFIED or not owner' }
+        '400': { description: 'MISSING_IMAGES or MISSING_OWNERSHIP_DOC' }
   /properties/{id}/availability:
     post:
-      summary: Owner confirms still_available, rented, or unpublish
+      tags: [Properties]
+      summary: Confirm listing availability freshness (owner)
+      responses:
+        '200': { description: 'Availability confirmed' }
+  /properties/{id}/trust-score:
+    get:
+      tags: [Properties]
+      summary: Explainable 0-100 Trust Score breakdown and history
+      responses:
+        '200': { description: 'Score breakdown' }
+  /properties/{id}/rent-estimate:
+    get:
+      tags: [Properties]
+      summary: AI fair-rent estimate (SQLite fallback when FastAPI offline)
+      responses:
+        '200': { description: 'Estimate' }
   /properties/{id}/qr:
     get:
-      summary: Get live QR JSON/SVG or download PNG/SVG
+      tags: [Properties]
+      summary: Live QR code for approved listing
+      responses:
+        '200': { description: 'QR image or payload' }
+
+  # ------------------------------ SEARCH ------------------------------
+  /search/properties:
+    get:
+      tags: [Search]
+      security: []
+      summary: Public search — ONLY APPROVED listings of VERIFIED owners
+      parameters:
+        - { in: query, name: q, schema: { type: string } }
+        - { in: query, name: locality, schema: { type: string } }
+        - { in: query, name: city, schema: { type: string } }
+        - { in: query, name: type, schema: { type: string } }
+        - { in: query, name: listingMode, schema: { type: string } }
+        - { in: query, name: furnishing, schema: { type: string } }
+        - { in: query, name: sharingType, schema: { type: string } }
+        - { in: query, name: gender, schema: { type: string } }
+        - { in: query, name: meals, schema: { type: boolean } }
+        - { in: query, name: verifiedOnly, schema: { type: boolean } }
+        - { in: query, name: minRent, schema: { type: number } }
+        - { in: query, name: maxRent, schema: { type: number } }
+        - { in: query, name: page, schema: { type: integer, default: 1 } }
+        - { in: query, name: limit, schema: { type: integer, default: 20 } }
+      responses:
+        '200': { description: 'Paginated approved listings' }
+  /localities:
+    get:
+      tags: [Search]
+      security: []
+      summary: Popular localities with approved listings
+      responses:
+        '200': { description: 'Locality aggregates' }
+
+  # ------------------------------ SOCIAL ------------------------------
   /p/{publicToken}:
     get:
-      summary: Public live QR verification endpoint
+      tags: [Social]
+      security: []
+      summary: Public listing page payload for QR token (approved listings only)
+      parameters:
+        - { in: path, name: publicToken, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 'Public listing payload' }
+  /shortlists:
+    get:
+      tags: [Social]
+      summary: Current user's shortlisted listings
+      responses: { '200': { description: 'Shortlists' } }
+    post:
+      tags: [Social]
+      summary: Add a listing to shortlist
+      responses: { '201': { description: 'Added' } }
+  /shortlists/{propertyId}:
+    delete:
+      tags: [Social]
+      summary: Remove a listing from shortlist
+      responses: { '200': { description: 'Removed' } }
+  /properties/{id}/enquiries:
+    post:
+      tags: [Social]
+      summary: Send an enquiry for an approved listing
+      responses: { '201': { description: 'Enquiry created' } }
+  /enquiries:
+    get:
+      tags: [Social]
+      summary: Role-scoped enquiries (tenant sent / owner received)
+      responses: { '200': { description: 'Enquiries' } }
+  /enquiries/{id}:
+    patch:
+      tags: [Social]
+      summary: Owner/admin respond to an enquiry
+      responses: { '200': { description: 'Updated' } }
+  /properties/{id}/reports:
+    post:
+      tags: [Social]
+      summary: Report a listing (rate limited)
+      responses: { '201': { description: 'Report queued for admin moderation' } }
   /properties/{id}/ratings:
     get:
-      summary: List ratings, average & star breakdown
+      tags: [Social]
+      summary: Listing ratings
+      responses: { '200': { description: 'Ratings' } }
     post:
-      summary: Submit or update 1-5 star rating & review
+      tags: [Social]
+      summary: Add a 1-5 star rating/review
+      responses: { '201': { description: 'Created' } }
+  /ratings/{ratingId}/reply:
+    patch:
+      tags: [Social]
+      summary: Owner/admin reply to a review
+      responses: { '200': { description: 'Reply saved' } }
   /properties/{id}/comments:
     get:
-      summary: List threaded public comments/Q&A
+      tags: [Social]
+      summary: Public comments and threaded Q&A
+      responses: { '200': { description: 'Comments' } }
     post:
-      summary: Post comment or reply
+      tags: [Social]
+      summary: Post a comment
+      responses: { '201': { description: 'Created' } }
+  /comments/{commentId}:
+    delete:
+      tags: [Social]
+      summary: Delete own comment (or admin)
+      responses: { '200': { description: 'Deleted' } }
   /chat/threads:
     get:
-      summary: List user chat threads with unread counts
+      tags: [Social]
+      summary: Direct tenant-owner chat threads
+      responses: { '200': { description: 'Threads' } }
     post:
-      summary: Open or fetch Owner–Tenant chat thread for a property
+      tags: [Social]
+      summary: Create or open a chat thread
+      responses: { '201': { description: 'Thread' } }
   /chat/threads/{threadId}/messages:
     get:
-      summary: Read thread messages (marks incoming read)
+      tags: [Social]
+      summary: List messages in a thread
+      responses: { '200': { description: 'Messages' } }
     post:
-      summary: Send a chat message
+      tags: [Social]
+      summary: Send a message
+      responses: { '201': { description: 'Message created' } }
   /properties/{id}/tours:
     post:
+      tags: [Social]
       summary: Schedule an in-person or video house tour
+      responses: { '201': { description: 'Tour scheduled' } }
   /tours:
     get:
-      summary: List role-scoped house tour bookings
+      tags: [Social]
+      summary: Role-scoped tour bookings
+      responses: { '200': { description: 'Tours' } }
   /tours/{id}:
     patch:
-      summary: Owner confirm/decline or tenant cancel tour
+      tags: [Social]
+      summary: Owner confirm/decline or tenant cancel a tour
+      responses: { '200': { description: 'Updated' } }
   /copilot/chat:
     post:
-      summary: SQLite-grounded RentPlus AI Copilot assistant
+      tags: [Social]
+      security: []
+      summary: SQLite-grounded RentPlus AI Copilot
+      responses: { '200': { description: 'Assistant reply' } }
+  /copilot/history/{sessionId}:
+    get:
+      tags: [Social]
+      summary: Copilot conversation history
+      responses: { '200': { description: 'History' } }
+  /notifications:
+    get:
+      tags: [Social]
+      summary: Current user's notifications
+      responses: { '200': { description: 'Notifications' } }
+  /notifications/{id}/read:
+    patch:
+      tags: [Social]
+      summary: Mark one notification as read
+      responses: { '200': { description: 'Updated' } }
+  /notifications/read-all:
+    post:
+      tags: [Social]
+      summary: Mark all notifications as read
+      responses: { '200': { description: 'Updated' } }
+
+  # ------------------------------- ADMIN ------------------------------
   /admin/dashboard/stats:
     get:
-      summary: Admin analytics KPIs and chart series
+      tags: [Admin]
+      summary: Admin KPIs and chart series
+      responses: { '200': { description: 'Stats' }, '403': { description: 'Admin role required' } }
+  /admin/kyc:
+    get:
+      tags: [Admin]
+      summary: Manual owner KYC review queue with signed private document links
+      responses: { '200': { description: 'KYC queue' } }
+  /admin/kyc/documents/{docId}/signed:
+    get:
+      tags: [Admin]
+      summary: Download a private KYC document via short-lived signed token
+      parameters:
+        - { in: path, name: docId, required: true, schema: { type: string } }
+        - { in: query, name: token, required: true, schema: { type: string } }
+      responses:
+        '200': { description: 'Document bytes (Cache-Control: private, no-store)' }
+        '401': { description: 'Invalid or expired token' }
+  /admin/kyc/{id}/decision:
+    post:
+      tags: [Admin]
+      summary: Manual KYC decision (UNDER_REVIEW, VERIFIED, REJECTED, RESUBMISSION_REQUIRED)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/DecisionRequest'
+                - properties:
+                    decision:
+                      type: string
+                      enum: [UNDER_REVIEW, VERIFIED, REJECTED, RESUBMISSION_REQUIRED]
+      responses:
+        '200': { description: 'Decision recorded, owner notified, audit log written' }
+        '400': { description: 'REASON_REQUIRED or VALIDATION_ERROR' }
+  /admin/property-verifications:
+    get:
+      tags: [Admin]
+      summary: Canonical per-property approval queue with images and signed document links
+      responses: { '200': { description: 'Verification queue' } }
+  /admin/property-verifications/{id}/decision:
+    post:
+      tags: [Admin]
+      summary: Per-property decision (UNDER_REVIEW, APPROVED, REJECTED, SUSPENDED)
+      description: APPROVED requires owner KYC VERIFIED plus >=1 photo and >=1 document.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/DecisionRequest'
+                - properties:
+                    decision:
+                      type: string
+                      enum: [UNDER_REVIEW, APPROVED, REJECTED, SUSPENDED]
+      responses:
+        '200': { description: 'Decision recorded and property status updated' }
+        '400': { description: 'REASON_REQUIRED' }
+        '409': { description: 'OWNER_KYC_REQUIRED or INCOMPLETE_SUBMISSION' }
   /admin/verifications:
     get:
-      summary: Owner & property verification queues
+      tags: [Admin]
+      summary: Legacy verification aggregate queue
+      responses: { '200': { description: 'Legacy queue' } }
+  /admin/verifications/{id}/decision:
+    post:
+      tags: [Admin]
+      deprecated: true
+      summary: Legacy admin decision (returns 410 USE_CANONICAL_ENDPOINT)
+      responses: { '410': { description: 'USE_CANONICAL_ENDPOINT' } }
   /admin/duplicates:
     get:
-      summary: Flagged duplicate review queue
+      tags: [Admin]
+      summary: Flagged duplicate listing review queue
+      responses: { '200': { description: 'Duplicate candidates' } }
+  /admin/duplicates/{id}/decision:
+    post:
+      tags: [Admin]
+      summary: Resolve a duplicate candidate
+      responses: { '200': { description: 'Resolved' } }
   /admin/reports:
     get:
+      tags: [Admin]
       summary: Tenant report moderation queue
+      responses: { '200': { description: 'Reports' } }
+  /admin/reports/{id}/decision:
+    post:
+      tags: [Admin]
+      summary: Resolve a tenant report
+      responses: { '200': { description: 'Resolved' } }
+  /admin/trust-scores:
+    get:
+      tags: [Admin]
+      summary: Trust score overview
+      responses: { '200': { description: 'Trust scores' } }
   /admin/models:
     get:
-      summary: Fair-rent & duplicate model metrics + FastAPI health
+      tags: [Admin]
+      summary: Fair-rent & duplicate model metrics and AI service health
+      responses: { '200': { description: 'Model metrics' } }
+  /admin/users:
+    get:
+      tags: [Admin]
+      summary: User directory
+      responses: { '200': { description: 'Users' } }
+  /admin/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Update user status / role (admin only)
+      responses: { '200': { description: 'Updated' } }
+  /admin/users/{id}/sessions:
+    get:
+      tags: [Admin]
+      summary: List active sessions for a user
+      responses: { '200': { description: 'Sessions' } }
+  /admin/users/{id}/revoke-sessions:
+    post:
+      tags: [Admin]
+      summary: Revoke all sessions for a user
+      responses: { '200': { description: 'Sessions revoked' } }
+  /admin/admins:
+    post:
+      tags: [Admin]
+      summary: Provision a new admin (existing admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10 }
+      responses:
+        '201': { description: 'Admin provisioned and audited' }
+        '403': { description: 'Admin role required' }
   /admin/audit-logs:
     get:
-      summary: Filterable audit log viewer
+      tags: [Admin]
+      summary: Filterable general audit log viewer
+      responses: { '200': { description: 'Audit entries' } }
+  /admin/admin-audit-logs:
+    get:
+      tags: [Admin]
+      summary: Privileged admin action audit trail
+      responses: { '200': { description: 'Admin audit entries' } }
+  /admin/jobs/availability-sweep:
+    post:
+      tags: [Admin]
+      summary: Trigger availability freshness sweep
+      responses: { '200': { description: 'Sweep completed and audited' } }

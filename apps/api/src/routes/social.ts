@@ -16,6 +16,17 @@ const reportLimiter = rateLimit({
   message: { success: false, data: null, error: { code: 'RATE_LIMITED', message: 'Too many reports submitted. Please try later.' } },
 });
 
+/** Tenants may only interact with admin-approved listings of KYC-verified, active owners. */
+function approvedProperty(db: ReturnType<typeof getDb>, propertyId: string | string[]) {
+  return db.prepare(`
+    SELECT p.* FROM properties p
+    JOIN users u ON u.id = p.owner_id
+    LEFT JOIN owner_profiles op ON op.user_id = p.owner_id
+    WHERE p.id = ? AND p.deleted_at IS NULL AND p.status = 'APPROVED'
+      AND u.status = 'active' AND u.deleted_at IS NULL AND op.kyc_status = 'VERIFIED'
+  `).get(String(propertyId)) as any;
+}
+
 // ==================== PUBLIC QR PAGE ====================
 // GET /api/v1/p/:publicToken
 router.get('/p/:publicToken', optionalAuth, (req, res) => {
@@ -25,11 +36,16 @@ router.get('/p/:publicToken', optionalAuth, (req, res) => {
 
   db.prepare(`UPDATE qr_codes SET scan_count = scan_count + 1 WHERE id = ?`).run(qr.id);
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND deleted_at IS NULL`).get(qr.property_id) as any;
-  if (!prop) return fail(res, 404, 'NOT_AVAILABLE', 'This property listing is no longer available.');
+  const ownerCheck = prop
+    ? db.prepare(`SELECT op.kyc_status, u.status FROM users u LEFT JOIN owner_profiles op ON op.user_id = u.id WHERE u.id = ?`).get(prop.owner_id) as any
+    : null;
+  if (!prop || prop.status !== 'APPROVED' || ownerCheck?.kyc_status !== 'VERIFIED' || ownerCheck?.status !== 'active') {
+    return fail(res, 404, 'NOT_AVAILABLE', 'This property listing is no longer available or has not been approved.');
+  }
 
   const trust = db.prepare(`SELECT score, explanation FROM trust_scores WHERE property_id = ?`).get(prop.id) as any;
   const cover = db.prepare(`SELECT url FROM property_images WHERE property_id = ? ORDER BY is_cover DESC, sort_order ASC LIMIT 1`).get(prop.id) as any;
-  const owner = db.prepare(`SELECT u.name, op.ekyc_status FROM users u LEFT JOIN owner_profiles op ON op.user_id = u.id WHERE u.id = ?`).get(prop.owner_id) as any;
+  const owner = db.prepare(`SELECT u.name, op.kyc_status FROM users u LEFT JOIN owner_profiles op ON op.user_id = u.id WHERE u.id = ?`).get(prop.owner_id) as any;
   const rentEst = db.prepare(`SELECT predicted_rent, range_low, range_high, label FROM rent_estimates WHERE property_id = ? ORDER BY created_at DESC LIMIT 1`).get(prop.id) as any;
 
   return ok(res, {
@@ -37,7 +53,7 @@ router.get('/p/:publicToken', optionalAuth, (req, res) => {
     title: prop.title,
     property_type: prop.property_type,
     status: prop.status,
-    available: prop.status === 'published',
+    available: prop.status === 'APPROVED',
     rent: prop.rent,
     deposit: prop.deposit,
     locality: prop.locality,
@@ -53,7 +69,7 @@ router.get('/p/:publicToken', optionalAuth, (req, res) => {
     trust_score: trust?.score ?? 0,
     trust_explanation: trust?.explanation || '',
     owner_name: owner?.name || 'Owner',
-    owner_verified: owner?.ekyc_status === 'approved',
+    owner_verified: owner?.kyc_status === 'VERIFIED',
     rent_estimate: rentEst || null,
     scan_count: qr.scan_count + 1,
     public_token: qr.public_token,
@@ -67,21 +83,21 @@ router.get('/shortlists', authenticate, (req, res) => {
   const rows = db.prepare(`
     SELECT s.id as shortlist_id, s.created_at as shortlisted_at,
            p.*, ts.score as trust_score, re.label as rent_label,
-           op.ekyc_status,
+           op.kyc_status,
            (SELECT url FROM property_images WHERE property_id = p.id ORDER BY is_cover DESC, sort_order ASC LIMIT 1) as cover_url
     FROM shortlists s
     JOIN properties p ON p.id = s.property_id
     LEFT JOIN trust_scores ts ON ts.property_id = p.id
     LEFT JOIN owner_profiles op ON op.user_id = p.owner_id
     LEFT JOIN rent_estimates re ON re.id = (SELECT id FROM rent_estimates WHERE property_id = p.id ORDER BY created_at DESC LIMIT 1)
-    WHERE s.tenant_id = ? AND p.deleted_at IS NULL
+    WHERE s.tenant_id = ? AND p.deleted_at IS NULL AND p.status = 'APPROVED'
     ORDER BY s.created_at DESC
   `).all(req.user!.sub) as any[];
 
   return ok(res, rows.map((r) => ({
     ...r,
     amenities: safeJsonParse<string[]>(r.amenities, []),
-    owner_verified: r.ekyc_status === 'approved',
+    owner_verified: r.kyc_status === 'VERIFIED',
     meals_included: Boolean(r.meals_included),
     ...buildGoogleMapsLinks(r.lat, r.lng, r.address),
   })));
@@ -91,8 +107,8 @@ router.post('/shortlists', authenticate, (req, res) => {
   const { property_id } = req.body || {};
   if (!property_id) return fail(res, 400, 'VALIDATION_ERROR', 'property_id is required');
   const db = getDb();
-  const prop = db.prepare(`SELECT id FROM properties WHERE id = ? AND deleted_at IS NULL`).get(property_id);
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, String(property_id));
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings can be shortlisted');
   db.prepare(`INSERT OR IGNORE INTO shortlists (id, tenant_id, property_id) VALUES (?, ?, ?)`).run(uuidv4(), req.user!.sub, property_id);
   return ok(res, { shortlisted: true, property_id }, 201);
 });
@@ -113,8 +129,8 @@ router.post('/properties/:id/enquiries', authenticate, (req, res) => {
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid enquiry');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, owner_id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, req.params.id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'You can only contact owners of admin-approved listings');
 
   const id = uuidv4();
   db.prepare(`
@@ -163,8 +179,8 @@ router.post('/properties/:id/reports', authenticate, reportLimiter, (req, res) =
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Select a valid report reason');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, req.params.id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings can be reported');
 
   const existing = db.prepare(`
     SELECT id FROM property_reports WHERE property_id = ? AND reporter_id = ? AND status IN ('open', 'needs_info')
@@ -213,8 +229,8 @@ router.post('/properties/:id/ratings', authenticate, (req, res) => {
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid review');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, owner_id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, req.params.id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings support this action');
 
   const id = uuidv4();
   db.prepare(`
@@ -284,8 +300,8 @@ router.post('/properties/:id/comments', authenticate, (req, res) => {
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid comment');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, owner_id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, req.params.id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings support this action');
 
   const id = uuidv4();
   db.prepare(`
@@ -322,7 +338,7 @@ router.get('/chat/threads', authenticate, (req, res) => {
            (SELECT url FROM property_images WHERE property_id = p.id ORDER BY is_cover DESC, sort_order ASC LIMIT 1) as cover_url,
            t.name as tenant_name,
            o.name as owner_name,
-           op.ekyc_status as owner_ekyc_status,
+           op.kyc_status as owner_kyc_status,
            (SELECT body FROM chat_messages WHERE thread_id = ct.id ORDER BY created_at DESC LIMIT 1) as last_message,
            (SELECT created_at FROM chat_messages WHERE thread_id = ct.id ORDER BY created_at DESC LIMIT 1) as last_msg_time,
            (SELECT COUNT(*) FROM chat_messages WHERE thread_id = ct.id AND sender_id != ? AND is_read = 0) as unread_count
@@ -346,8 +362,8 @@ router.post('/chat/threads', authenticate, (req, res) => {
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', 'property_id is required');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, owner_id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(parsed.data.property_id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, parsed.data.property_id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings support this action');
   if (prop.owner_id === req.user!.sub) {
     return fail(res, 400, 'SELF_CHAT', 'Owners cannot open a tenant chat thread with themselves. Open Messages to reply to tenants.');
   }
@@ -432,8 +448,8 @@ router.post('/properties/:id/tours', authenticate, (req, res) => {
   if (!parsed.success) return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid tour booking');
 
   const db = getDb();
-  const prop = db.prepare(`SELECT id, owner_id, title FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  const prop = approvedProperty(db, req.params.id);
+  if (!prop) return fail(res, 404, 'NOT_APPROVED', 'Only admin-approved listings support this action');
 
   const id = uuidv4();
   db.prepare(`

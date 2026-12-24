@@ -277,7 +277,7 @@ export default function HomePage() {
           </div>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
             {[
-              { icon: ShieldCheck, title: 'Owner & Deed Verified', desc: 'eKYC sandbox adapter + DPDP consent + admin-reviewed ownership proof before publishing.' },
+              { icon: ShieldCheck, title: 'Manual Owner & Listing Review', desc: 'DPDP consent, private KYC documents, and per-property administrator approval before a listing goes public.' },
               { icon: Scale, title: 'AI Fair-Rent Gauge', desc: 'Compares asking rent against locality, BHK, type & furnishing benchmarks with clear labels.' },
               { icon: QrCode, title: 'Live Property QR', desc: 'Every published home, PG or lease gets a tamper-proof QR link showing live availability & trust.' },
               { icon: MapPin, title: 'Google Maps & Tours', desc: 'One-click Google Maps directions, room-by-room virtual tours, and scheduled owner visits.' },

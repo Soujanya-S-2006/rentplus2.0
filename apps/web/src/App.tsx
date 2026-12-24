@@ -15,6 +15,9 @@ import TenantDashboard from './pages/TenantDashboard';
 import OwnerDashboard from './pages/OwnerDashboard';
 import PropertyFormPage from './pages/PropertyFormPage';
 import AdminDashboard from './pages/AdminDashboard';
+import AdminLoginPage from './pages/AdminLoginPage';
+import VerifyEmailPage from './pages/VerifyEmailPage';
+import ResetPasswordPage from './pages/ResetPasswordPage';
 import QrPublicPage from './pages/QrPublicPage';
 
 function ProtectedRoute({ children, roles }: { children: React.ReactNode; roles?: string[] }) {
@@ -36,7 +39,7 @@ function Footer() {
           <p className="text-xs text-slate-400 leading-relaxed">
             Trust-first direct owner-to-tenant rental platform supporting Houses, Apartments, Hostels, PGs & Lease availability. Powered by SQLite, Express, React & optional Python FastAPI AI service.
           </p>
-          <p className="text-[11px] text-amber-300">Pilot Note: eKYC & SMS/OTP run in Sandbox mock mode.</p>
+          <p className="text-[11px] text-amber-300">Manual admin review for owner KYC & listings. Sandbox email/SMS adapters only in development.</p>
         </div>
         <div className="flex flex-wrap gap-8 text-xs">
           <div className="space-y-2">
@@ -70,12 +73,15 @@ function AppShell() {
           <Route path="/search" element={<SearchPage />} />
           <Route path="/properties/:id" element={<PropertyDetailPage />} />
           <Route path="/auth" element={<AuthPage />} />
+          <Route path="/admin/login" element={<AdminLoginPage />} />
+          <Route path="/verify-email" element={<VerifyEmailPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/p/:publicToken" element={<QrPublicPage />} />
           <Route path="/messages" element={<ProtectedRoute><MessagesPage /></ProtectedRoute>} />
-          <Route path="/tenant/dashboard" element={<ProtectedRoute roles={['tenant', 'admin']}><TenantDashboard /></ProtectedRoute>} />
-          <Route path="/owner/dashboard" element={<ProtectedRoute roles={['owner', 'admin']}><OwnerDashboard /></ProtectedRoute>} />
-          <Route path="/owner/listings/new" element={<ProtectedRoute roles={['owner', 'admin']}><PropertyFormPage /></ProtectedRoute>} />
-          <Route path="/owner/listings/:id/edit" element={<ProtectedRoute roles={['owner', 'admin']}><PropertyFormPage /></ProtectedRoute>} />
+          <Route path="/tenant/dashboard" element={<ProtectedRoute roles={['tenant']}><TenantDashboard /></ProtectedRoute>} />
+          <Route path="/owner/dashboard" element={<ProtectedRoute roles={['owner']}><OwnerDashboard /></ProtectedRoute>} />
+          <Route path="/owner/listings/new" element={<ProtectedRoute roles={['owner']}><PropertyFormPage /></ProtectedRoute>} />
+          <Route path="/owner/listings/:id/edit" element={<ProtectedRoute roles={['owner']}><PropertyFormPage /></ProtectedRoute>} />
           <Route path="/admin/dashboard" element={<ProtectedRoute roles={['admin']}><AdminDashboard /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

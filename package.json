@@ -11,7 +11,12 @@
     "build:web": "npm --prefix apps/web run build",
     "build": "npm run build:api && npm run build:web",
     "seed": "npm --prefix apps/api run seed",
+    "create-admin": "npm --prefix apps/api run create-admin",
+    "test:security": "npm --prefix apps/api run test:security",
     "start:api": "npm --prefix apps/api run start",
     "start:ai": "python -m uvicorn main:app --app-dir apps/ai-service --host 127.0.0.1 --port 8000"
+  },
+  "dependencies": {
+    "vite": "^8.4.5"
   }
 }

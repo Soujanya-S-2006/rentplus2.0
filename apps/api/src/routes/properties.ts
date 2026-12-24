@@ -4,7 +4,14 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import multer from 'multer';
-import { authenticate, optionalAuth, requireRole } from '../middleware/auth.js';
+import {
+  authenticate,
+  optionalAuth,
+  requireContactVerified,
+  requireRole,
+  requireVerifiedOwner,
+} from '../middleware/auth.js';
+import { uploadRateLimiter } from '../middleware/security.js';
 import { getDb } from '../db/database.js';
 import { config } from '../config.js';
 import { buildGoogleMapsLinks, fail, ok, safeJsonParse } from '../utils/response.js';
@@ -16,9 +23,85 @@ import { signDocumentToken, verifyDocumentToken } from '../utils/crypto.js';
 
 const router = Router();
 
-// Ensure upload dirs exist
-if (!fs.existsSync(config.publicUploadsDir)) fs.mkdirSync(config.publicUploadsDir, { recursive: true });
-if (!fs.existsSync(config.privateUploadsDir)) fs.mkdirSync(config.privateUploadsDir, { recursive: true });
+for (const dir of [config.publicUploadsDir, config.privateUploadsDir]) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+const DOC_TYPES = ['sale_deed', 'tax_receipt', 'electricity_bill', 'lease_agreement', 'authorization_letter'] as const;
+const MATERIAL_FIELDS = new Set([
+  'title', 'description', 'property_type', 'listing_mode', 'bhk', 'area_sqft', 'rent',
+  'deposit', 'address', 'locality', 'city', 'pincode', 'amenities', 'furnishing',
+]);
+
+const isPublicStatus = (status: string) => status === 'APPROVED';
+
+function isPubliclyVisible(prop: any, db = getDb()): boolean {
+  if (!isPublicStatus(prop.status)) return false;
+  const owner = db.prepare(`
+    SELECT u.status, u.deleted_at, op.kyc_status
+    FROM users u LEFT JOIN owner_profiles op ON op.user_id = u.id
+    WHERE u.id = ?
+  `).get(prop.owner_id) as any;
+  return Boolean(owner && owner.status === 'active' && !owner.deleted_at && owner.kyc_status === 'VERIFIED');
+}
+
+function ensureVerificationRecord(propId: string, ownerId: string, status: 'PENDING_VERIFICATION' | 'UNDER_REVIEW') {
+  const db = getDb();
+  const existing = db.prepare(`SELECT id FROM property_verifications WHERE property_id = ? ORDER BY submitted_at DESC LIMIT 1`).get(propId) as any;
+  const prop = db.prepare(`SELECT address, property_type FROM properties WHERE id = ?`).get(propId) as any;
+  const owner = db.prepare(`SELECT name, email, mobile FROM users WHERE id = ?`).get(ownerId) as any;
+  const docs = db.prepare(`SELECT id FROM property_documents WHERE property_id = ?`).all(propId) as any[];
+  const photoCount = (db.prepare(`SELECT COUNT(*) as c FROM property_images WHERE property_id = ?`).get(propId) as any).c;
+
+  if (existing) {
+    db.prepare(`
+      UPDATE property_verifications
+      SET status = ?, property_address = ?, property_type = ?, representative_name = ?,
+          representative_email = ?, representative_mobile = ?, document_ids_json = ?,
+          photo_count = ?, submitted_at = datetime('now'), rejection_reason = NULL
+      WHERE id = ?
+    `).run(
+      status, prop.address, prop.property_type, owner?.name || 'Owner',
+      owner?.email || null, owner?.mobile || null, JSON.stringify(docs.map((d) => d.id)),
+      photoCount, existing.id
+    );
+    return existing.id as string;
+  }
+  const id = uuidv4();
+  db.prepare(`
+    INSERT INTO property_verifications (
+      id, property_id, owner_id, property_address, property_type, representative_name,
+      representative_email, representative_mobile, document_ids_json, photo_count, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id, propId, ownerId, prop.address, prop.property_type, owner?.name || 'Owner',
+    owner?.email || null, owner?.mobile || null, JSON.stringify(docs.map((d) => d.id)),
+    photoCount, status
+  );
+  return id;
+}
+
+function resetApprovalOnMaterialChange(prop: any, reason: string) {
+  const db = getDb();
+  if (prop.status !== 'APPROVED') return false;
+  db.prepare(`
+    UPDATE properties SET status = 'PENDING_VERIFICATION', version = version + 1, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(prop.id);
+  ensureVerificationRecord(prop.id, prop.owner_id, 'PENDING_VERIFICATION');
+  writeAuditLog({
+    actorId: prop.owner_id, actorRole: 'owner', action: 'PROPERTY_REAPPROVAL_REQUIRED',
+    entityType: 'property', entityId: prop.id, reason, ipAddress: null,
+  });
+  createNotification(
+    prop.owner_id,
+    'Listing Pending Re-approval',
+    `Your changes to "${prop.title}" require administrator approval before the listing is visible again.`,
+    'warning',
+    '/owner/dashboard'
+  );
+  return true;
+}
 
 const imageStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, config.publicUploadsDir),
@@ -60,6 +143,21 @@ const uploadDoc = multer({
   },
 });
 
+function magicBytesMatch(filePath: string, mime: string): boolean {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.alloc(8);
+    fs.readSync(fd, buf, 0, 8, 0);
+    if (mime === 'application/pdf') return buf.subarray(0, 4).toString('ascii') === '%PDF';
+    if (mime === 'image/jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    if (mime === 'image/png') return buf.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    if (mime === 'text/plain') return !buf.includes(0);
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const propertySchema = z.object({
   title: z.string().min(5, 'Title must be at least 5 characters').max(140),
   description: z.string().min(20, 'Description must be at least 20 characters').max(3000),
@@ -71,7 +169,7 @@ const propertySchema = z.object({
   total_floors: z.coerce.number().int().min(1).max(100).default(4),
   age_years: z.coerce.number().int().min(0).max(100).default(2),
   furnishing: z.enum(['furnished', 'semi_furnished', 'unfurnished']).default('semi_furnished'),
-  amenities: z.array(z.string()).default([]),
+  amenities: z.array(z.string().max(60)).max(30).default([]),
   rent: z.coerce.number().int().min(1000, 'Rent must be at least ₹1,000'),
   deposit: z.coerce.number().int().min(0).default(0),
   maintenance_fee: z.coerce.number().int().min(0).default(0),
@@ -104,7 +202,7 @@ function hydrateProperty(prop: any, viewer?: { sub: string; role: string }) {
     .all(prop.id) as any[];
   const owner = db
     .prepare(`
-      SELECT u.id, u.name, u.email, u.mobile, op.ekyc_status, op.company_name, op.bio, op.response_rate
+      SELECT u.id, u.name, u.email, u.mobile, op.kyc_status, op.company_name, op.bio, op.response_rate
       FROM users u
       LEFT JOIN owner_profiles op ON op.user_id = u.id
       WHERE u.id = ?
@@ -120,15 +218,18 @@ function hydrateProperty(prop: any, viewer?: { sub: string; role: string }) {
   const ownership = db
     .prepare(`SELECT id, status, submitted_at, reviewed_at, rejection_reason FROM ownership_verifications WHERE property_id = ? ORDER BY submitted_at DESC LIMIT 1`)
     .get(prop.id) as any;
+  const verification = db
+    .prepare(`SELECT id, status, rejection_reason, submitted_at, reviewed_at FROM property_verifications WHERE property_id = ? ORDER BY submitted_at DESC LIMIT 1`)
+    .get(prop.id) as any;
   const dup = db
     .prepare(`SELECT id, status, score, admin_decision, matches_json, model_version, created_at FROM duplicate_detection_results WHERE property_id = ? ORDER BY created_at DESC LIMIT 1`)
     .get(prop.id) as any;
   const qr = db.prepare(`SELECT public_token, target_url, scan_count FROM qr_codes WHERE property_id = ?`).get(prop.id) as any;
+  // Private ownership docs are visible ONLY to the listing owner or an admin.
   const docs = viewer && (viewer.role === 'admin' || viewer.sub === prop.owner_id)
     ? db.prepare(`SELECT id, doc_type, original_name, mime_type, size_bytes, status, created_at FROM property_documents WHERE property_id = ?`).all(prop.id)
     : [];
 
-  // Contact visibility rule (PRD FR-TEN-4): reveal phone/email if owner/admin or tenant has enquired/chatted
   let contactRevealed = false;
   let isShortlisted = false;
   if (viewer) {
@@ -154,8 +255,8 @@ function hydrateProperty(prop: any, viewer?: { sub: string; role: string }) {
       ? {
           id: owner.id,
           name: owner.name,
-          ekyc_status: owner.ekyc_status || 'pending',
-          verified: owner.ekyc_status === 'approved',
+          kyc_status: owner.kyc_status || 'NOT_SUBMITTED',
+          verified: owner.kyc_status === 'VERIFIED',
           company_name: owner.company_name,
           bio: owner.bio,
           response_rate: owner.response_rate || 95,
@@ -175,18 +276,19 @@ function hydrateProperty(prop: any, viewer?: { sub: string; role: string }) {
       : { score: 0, explanation: 'Pending calculation', factors: [], history: [] },
     rent_estimate: rentEst || null,
     ownership_verification: ownership || null,
+    verification,
     duplicate_check: dup
       ? { ...dup, matches: safeJsonParse<any[]>(dup.matches_json, []) }
       : null,
-    qr: qr || null,
+    qr: isPublicStatus(prop.status) || (viewer && (viewer.role === 'admin' || viewer.sub === prop.owner_id)) ? qr || null : null,
     documents: docs,
     is_shortlisted: isShortlisted,
     ...buildGoogleMapsLinks(prop.lat, prop.lng, prop.address),
   };
 }
 
-// POST /api/v1/properties
-router.post('/', authenticate, requireRole('owner'), async (req, res) => {
+// POST /api/v1/properties — creates a DRAFT only; never publishes.
+router.post('/', authenticate, requireRole('owner'), requireContactVerified, async (req, res) => {
   const parsed = propertySchema.safeParse(req.body);
   if (!parsed.success) {
     return fail(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid property details', parsed.error.flatten());
@@ -205,7 +307,7 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
       attached_bathroom, lease_duration_months, lock_in_months, lease_type, lease_amount,
       notice_period_days, video_tour_url
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 1,
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
   `).run(
@@ -217,7 +319,6 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
     d.notice_period_days, d.video_tour_url || null
   );
 
-  // Immediately run fair-rent estimate & initial trust score
   const est = await predictFairRent({
     property_type: d.property_type,
     listing_mode: mode,
@@ -235,7 +336,6 @@ router.post('/', authenticate, requireRole('owner'), async (req, res) => {
   });
   saveRentEstimate(id, est, { locality: d.locality, bhk: d.bhk, area_sqft: d.area_sqft, property_type: d.property_type });
   calculateAndSaveTrustScore(id, 'draft_created');
-
   writeAuditLog({ actorId: req.user!.sub, actorRole: 'owner', action: 'PROPERTY_CREATED', entityType: 'property', entityId: id, ipAddress: req.ip });
 
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ?`).get(id);
@@ -250,8 +350,10 @@ router.get('/mine', authenticate, requireRole('owner'), (req, res) => {
            ts.score as trust_score,
            re.label as rent_label, re.predicted_rent,
            ov.status as ownership_status,
+           pv.status as verification_status, pv.rejection_reason as verification_rejection_reason,
            (SELECT url FROM property_images WHERE property_id = p.id ORDER BY is_cover DESC, sort_order ASC LIMIT 1) as cover_url,
            (SELECT COUNT(*) FROM property_images WHERE property_id = p.id) as image_count,
+           (SELECT COUNT(*) FROM property_documents WHERE property_id = p.id) as document_count,
            (SELECT COUNT(*) FROM enquiries WHERE property_id = p.id AND status = 'new') as new_enquiries,
            (SELECT COUNT(*) FROM tour_bookings WHERE property_id = p.id AND status = 'pending') as pending_tours,
            (SELECT status FROM duplicate_detection_results WHERE property_id = p.id ORDER BY created_at DESC LIMIT 1) as duplicate_status
@@ -259,6 +361,7 @@ router.get('/mine', authenticate, requireRole('owner'), (req, res) => {
     LEFT JOIN trust_scores ts ON ts.property_id = p.id
     LEFT JOIN rent_estimates re ON re.id = (SELECT id FROM rent_estimates WHERE property_id = p.id ORDER BY created_at DESC LIMIT 1)
     LEFT JOIN ownership_verifications ov ON ov.id = (SELECT id FROM ownership_verifications WHERE property_id = p.id ORDER BY submitted_at DESC LIMIT 1)
+    LEFT JOIN property_verifications pv ON pv.id = (SELECT id FROM property_verifications WHERE property_id = p.id ORDER BY submitted_at DESC LIMIT 1)
     WHERE p.owner_id = ? AND p.deleted_at IS NULL
     ORDER BY p.updated_at DESC
   `).all(req.user!.sub) as any[];
@@ -274,38 +377,47 @@ router.get('/mine', authenticate, requireRole('owner'), (req, res) => {
   );
 });
 
-// GET /api/v1/properties/documents/:docId/signed (Signed URL download with audit log)
-router.get('/documents/:docId/signed', (req, res) => {
+// GET /api/v1/properties/documents/:docId/signed — signed URL download; validates live session, actor and DB role.
+router.get('/documents/:docId/signed', authenticate, (req, res) => {
   const token = String(req.query.token || '');
   if (!token) return fail(res, 401, 'TOKEN_REQUIRED', 'Signed document token is required');
   try {
-    const payload = verifyDocumentToken(token);
+    const payload = verifyDocumentToken(token, 'private_doc');
     if (payload.docId !== req.params.docId) {
       return fail(res, 403, 'TOKEN_MISMATCH', 'Signed token does not match document');
+    }
+    if (req.user!.role !== 'admin' && payload.adminId !== req.user!.sub) {
+      return fail(res, 403, 'FORBIDDEN', 'Signed link was issued for another user');
     }
     const db = getDb();
     const doc = db.prepare(`SELECT * FROM property_documents WHERE id = ?`).get(req.params.docId) as any;
     if (!doc) return fail(res, 404, 'NOT_FOUND', 'Document not found');
-    const filePath = path.join(config.privateUploadsDir, doc.object_key);
+
+    const actor = db.prepare(`SELECT id, role, status FROM users WHERE id = ? AND deleted_at IS NULL`).get(payload.adminId) as any;
+    const authorized = Boolean(actor && actor.status === 'active' && (actor.role === 'admin' || actor.id === doc.owner_id));
+    if (!authorized) return fail(res, 403, 'FORBIDDEN', 'Signed link issuer is not authorized to view this document');
+
+    const filePath = path.join(config.privateUploadsDir, path.basename(doc.object_key));
     if (!fs.existsSync(filePath)) return fail(res, 404, 'FILE_MISSING', 'Document file not found in storage');
 
     writeAuditLog({
       actorId: payload.adminId,
-      actorRole: 'admin',
+      actorRole: actor.role,
       action: 'PRIVATE_DOC_VIEWED',
       entityType: 'property_document',
       entityId: doc.id,
       ipAddress: req.ip,
     });
     res.setHeader('Content-Type', doc.mime_type || 'application/octet-stream');
-    res.setHeader('Content-Disposition', `inline; filename="${doc.original_name}"`);
+    res.setHeader('Content-Disposition', `inline; filename="${path.basename(doc.original_name).replace(/[^\w.\- ]/g, '_')}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
     return fs.createReadStream(filePath).pipe(res);
   } catch {
     return fail(res, 401, 'TOKEN_EXPIRED', 'Signed document link has expired or is invalid');
   }
 });
 
-// GET /api/v1/properties/:id/documents/:docId/sign-url (Admin or Owner generates short-lived URL)
+// GET /api/v1/properties/:id/documents/:docId/sign-url
 router.get('/:id/documents/:docId/sign-url', authenticate, (req, res) => {
   const db = getDb();
   const doc = db.prepare(`SELECT * FROM property_documents WHERE id = ? AND property_id = ?`).get(req.params.docId, req.params.id) as any;
@@ -313,7 +425,7 @@ router.get('/:id/documents/:docId/sign-url', authenticate, (req, res) => {
   if (req.user!.role !== 'admin' && req.user!.sub !== doc.owner_id) {
     return fail(res, 403, 'FORBIDDEN', 'Not authorized to access this private document');
   }
-  const token = signDocumentToken(doc.id, req.user!.sub);
+  const token = signDocumentToken(doc.id, req.user!.sub, 'private_doc');
   return ok(res, {
     url: `/api/v1/properties/documents/${doc.id}/signed?token=${encodeURIComponent(token)}`,
     expires_in_seconds: 600,
@@ -321,20 +433,20 @@ router.get('/:id/documents/:docId/sign-url', authenticate, (req, res) => {
   });
 });
 
-// GET /api/v1/properties/:id
+// GET /api/v1/properties/:id — public only when APPROVED and owner KYC VERIFIED
 router.get('/:id', optionalAuth, (req, res) => {
   const db = getDb();
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
   if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property listing not found');
 
   const isOwnerOrAdmin = req.user && (req.user.role === 'admin' || req.user.sub === prop.owner_id);
-  if (prop.status !== 'published' && !isOwnerOrAdmin) {
+  if (!isPubliclyVisible(prop, db) && !isOwnerOrAdmin) {
     return fail(res, 403, 'NOT_PUBLISHED', 'This listing is currently not publicly available');
   }
   return ok(res, hydrateProperty(prop, req.user));
 });
 
-// PATCH /api/v1/properties/:id (Optimistic locking with version)
+// PATCH /api/v1/properties/:id (Optimistic locking with version; material edits re-trigger admin approval)
 router.patch('/:id', authenticate, requireRole('owner', 'admin'), async (req, res) => {
   const db = getDb();
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
@@ -373,31 +485,35 @@ router.patch('/:id', authenticate, requireRole('owner', 'admin'), async (req, re
     return ok(res, hydrateProperty(prop, req.user));
   }
 
+  const material = Object.keys(d).some((k) => MATERIAL_FIELDS.has(k));
   updates.push(`version = version + 1`, `updated_at = datetime('now')`);
   params.push(prop.id);
   db.prepare(`UPDATE properties SET ${updates.join(', ')} WHERE id = ?`).run(...params);
 
   const updated = db.prepare(`SELECT * FROM properties WHERE id = ?`).get(prop.id) as any;
-
-  // Material edits re-trigger fair-rent & trust score recalculation
-  if (d.rent !== undefined || d.address !== undefined || d.area_sqft !== undefined || d.locality !== undefined) {
-    const est = await predictFairRent({
-      property_type: updated.property_type,
-      locality: updated.locality,
-      city: updated.city,
-      bhk: updated.bhk,
-      area_sqft: updated.area_sqft,
-      furnishing: updated.furnishing,
-      amenities: safeJsonParse<string[]>(updated.amenities, []),
-      sharing_type: updated.sharing_type,
-      meals_included: Boolean(updated.meals_included),
-      asking_rent: updated.rent,
-    });
-    saveRentEstimate(updated.id, est, { updated_on_edit: true, rent: updated.rent });
-    calculateAndSaveTrustScore(updated.id, 'material_edit');
+  if (req.user!.role === 'owner' && material) {
+    resetApprovalOnMaterialChange(updated, 'material_edit_by_owner');
   }
 
-  return ok(res, hydrateProperty(updated, req.user));
+  const finalProp = db.prepare(`SELECT * FROM properties WHERE id = ?`).get(prop.id) as any;
+  if (d.rent !== undefined || d.address !== undefined || d.area_sqft !== undefined || d.locality !== undefined) {
+    const est = await predictFairRent({
+      property_type: finalProp.property_type,
+      locality: finalProp.locality,
+      city: finalProp.city,
+      bhk: finalProp.bhk,
+      area_sqft: finalProp.area_sqft,
+      furnishing: finalProp.furnishing,
+      amenities: safeJsonParse<string[]>(finalProp.amenities, []),
+      sharing_type: finalProp.sharing_type,
+      meals_included: Boolean(finalProp.meals_included),
+      asking_rent: finalProp.rent,
+    });
+    saveRentEstimate(finalProp.id, est, { updated_on_edit: true, rent: finalProp.rent });
+    calculateAndSaveTrustScore(finalProp.id, 'material_edit');
+  }
+
+  return ok(res, hydrateProperty(finalProp, req.user));
 });
 
 // DELETE /api/v1/properties/:id (Soft delete)
@@ -408,22 +524,22 @@ router.delete('/:id', authenticate, requireRole('owner', 'admin'), (req, res) =>
   if (req.user!.role !== 'admin' && prop.owner_id !== req.user!.sub) {
     return fail(res, 403, 'FORBIDDEN', 'You can only delete your own listings');
   }
-  db.prepare(`UPDATE properties SET deleted_at = datetime('now'), status = 'unpublished' WHERE id = ?`).run(prop.id);
+  db.prepare(`UPDATE properties SET deleted_at = datetime('now'), status = 'UNPUBLISHED' WHERE id = ?`).run(prop.id);
   writeAuditLog({ actorId: req.user!.sub, actorRole: req.user!.role, action: 'PROPERTY_DELETED', entityType: 'property', entityId: prop.id, ipAddress: req.ip });
   return ok(res, { deleted: true, id: prop.id });
 });
 
 // POST /api/v1/properties/:id/images
-router.post('/:id/images', authenticate, requireRole('owner', 'admin'), (req, res) => {
-  uploadImages.array('images', 10)(req, res, async (err) => {
-    if (err) return fail(res, 400, 'UPLOAD_ERROR', err.message || 'Image upload failed');
-    const db = getDb();
-    const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
-    if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
-    if (req.user!.role !== 'admin' && prop.owner_id !== req.user!.sub) {
-      return fail(res, 403, 'FORBIDDEN', 'Not authorized to upload images for this listing');
-    }
+router.post('/:id/images', authenticate, requireRole('owner', 'admin'), uploadRateLimiter, (req, res) => {
+  const db = getDb();
+  const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
+  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  if (req.user!.role !== 'admin' && prop.owner_id !== req.user!.sub) {
+    return fail(res, 403, 'FORBIDDEN', 'Not authorized to upload images for this listing');
+  }
 
+  uploadImages.array('images', 10)(req, res, (err) => {
+    if (err) return fail(res, 400, 'UPLOAD_ERROR', err.message || 'Image upload failed');
     const files = (req.files || []) as Express.Multer.File[];
     if (files.length === 0) {
       return fail(res, 400, 'NO_FILES', 'Please select at least one image file to upload');
@@ -442,7 +558,6 @@ router.post('/:id/images', authenticate, requireRole('owner', 'admin'), (req, re
     files.forEach((f, idx) => {
       const id = uuidv4();
       const url = `/uploads/public/${f.filename}`;
-      // Simple deterministic content hash fingerprint fallback for image dedup
       const buf = fs.readFileSync(f.path);
       let hashHex = '';
       const step = Math.max(1, Math.floor(buf.length / 16));
@@ -454,12 +569,13 @@ router.post('/:id/images', authenticate, requireRole('owner', 'admin'), (req, re
       inserted.push({ id, url, room_label: roomLabel, caption: caption || f.originalname, is_cover: isCover });
     });
 
-    // Update virtual tour rooms cache
     const allImgs = db.prepare(`SELECT url, room_label, caption FROM property_images WHERE property_id = ? ORDER BY sort_order ASC`).all(prop.id) as any[];
     const tourRooms = allImgs.map((i) => ({ label: i.room_label || 'Room', image_url: i.url, caption: i.caption || '' }));
     db.prepare(`UPDATE properties SET virtual_tour_rooms = ?, updated_at = datetime('now') WHERE id = ?`)
       .run(JSON.stringify(tourRooms), prop.id);
 
+    const fresh = db.prepare(`SELECT * FROM properties WHERE id = ?`).get(prop.id);
+    if (req.user!.role === 'owner') resetApprovalOnMaterialChange(fresh, 'images_uploaded_on_approved_listing');
     calculateAndSaveTrustScore(prop.id, 'images_uploaded');
     return ok(res, { uploaded: inserted, total_images: allImgs.length }, 201);
   });
@@ -477,35 +593,41 @@ router.delete('/:id/images/:imageId', authenticate, requireRole('owner', 'admin'
   const allImgs = db.prepare(`SELECT url, room_label, caption FROM property_images WHERE property_id = ? ORDER BY sort_order ASC`).all(prop.id) as any[];
   const tourRooms = allImgs.map((i) => ({ label: i.room_label || 'Room', image_url: i.url, caption: i.caption || '' }));
   db.prepare(`UPDATE properties SET virtual_tour_rooms = ? WHERE id = ?`).run(JSON.stringify(tourRooms), prop.id);
+  if (req.user!.role === 'owner') resetApprovalOnMaterialChange(prop, 'image_deleted_on_approved_listing');
   return ok(res, { deleted: true });
 });
 
 // POST /api/v1/properties/:id/ownership-documents
-router.post('/:id/ownership-documents', authenticate, requireRole('owner'), (req, res) => {
+router.post('/:id/ownership-documents', authenticate, requireRole('owner'), uploadRateLimiter, (req, res) => {
+  const db = getDb();
+  const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`).get(req.params.id, req.user!.sub) as any;
+  if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found or not owned by you');
+
   uploadDoc.single('document')(req, res, (err) => {
     if (err) return fail(res, 400, 'UPLOAD_ERROR', err.message || 'Document upload failed');
-    const db = getDb();
-    const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND owner_id = ?`).get(req.params.id, req.user!.sub) as any;
-    if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found or not owned by you');
-
     const file = req.file;
     if (!file) return fail(res, 400, 'NO_FILE', 'Please attach an ownership proof document (PDF/JPG/PNG/TXT).');
+    if (!magicBytesMatch(file.path, file.mimetype)) {
+      fs.unlinkSync(file.path);
+      return fail(res, 400, 'INVALID_FILE_CONTENT', 'File content does not match its declared type');
+    }
 
-    const docType = ['sale_deed', 'tax_receipt', 'electricity_bill', 'lease_agreement'].includes(req.body.doc_type)
-      ? req.body.doc_type
-      : 'tax_receipt';
-
+    const docType = (DOC_TYPES as readonly string[]).includes(req.body.doc_type) ? req.body.doc_type : 'tax_receipt';
     const docId = uuidv4();
-    db.prepare(`
-      INSERT INTO property_documents (id, property_id, owner_id, doc_type, object_key, original_name, mime_type, size_bytes, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-    `).run(docId, prop.id, req.user!.sub, docType, file.filename, file.originalname, file.mimetype, file.size);
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO property_documents (id, property_id, owner_id, doc_type, object_key, original_name, mime_type, size_bytes, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')
+      `).run(docId, prop.id, req.user!.sub, docType, file.filename, path.basename(file.originalname), file.mimetype, file.size);
 
-    db.prepare(`
-      INSERT INTO ownership_verifications (id, property_id, owner_id, document_id, status)
-      VALUES (?, ?, ?, ?, 'under_review')
-    `).run(uuidv4(), prop.id, req.user!.sub, docId);
+      db.prepare(`
+        INSERT INTO ownership_verifications (id, property_id, owner_id, document_id, status)
+        VALUES (?, ?, ?, ?, 'PENDING')
+      `).run(uuidv4(), prop.id, req.user!.sub, docId);
+    })();
 
+    const fresh = db.prepare(`SELECT * FROM properties WHERE id = ?`).get(prop.id);
+    resetApprovalOnMaterialChange(fresh, 'ownership_doc_changed_on_approved_listing');
     calculateAndSaveTrustScore(prop.id, 'ownership_doc_uploaded');
     writeAuditLog({
       actorId: req.user!.sub,
@@ -516,15 +638,20 @@ router.post('/:id/ownership-documents', authenticate, requireRole('owner'), (req
       ipAddress: req.ip,
     });
 
-    return ok(res, { id: docId, doc_type: docType, original_name: file.originalname, status: 'under_review' }, 201);
+    return ok(res, { id: docId, doc_type: docType, original_name: path.basename(file.originalname), status: 'PENDING' }, 201);
   });
 });
 
-// POST /api/v1/properties/:id/submit
-router.post('/:id/submit', authenticate, requireRole('owner'), async (req, res) => {
+// POST /api/v1/properties/:id/submit — submits for ADMIN review ONLY; never auto-publishes.
+router.post('/:id/submit', authenticate, requireRole('owner'), requireContactVerified, requireVerifiedOwner, async (req, res) => {
   const db = getDb();
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`).get(req.params.id, req.user!.sub) as any;
   if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+
+  const imageCount = (db.prepare(`SELECT COUNT(*) as c FROM property_images WHERE property_id = ?`).get(prop.id) as any).c;
+  const docCount = (db.prepare(`SELECT COUNT(*) as c FROM property_documents WHERE property_id = ?`).get(prop.id) as any).c;
+  if (imageCount < 1) return fail(res, 400, 'MISSING_IMAGES', 'Upload at least one property photo before submitting for verification');
+  if (docCount < 1) return fail(res, 400, 'MISSING_OWNERSHIP_DOC', 'Upload an ownership proof or authorization letter before submitting');
 
   const dupResult = await runDuplicateCheck(prop.id);
   const rentResult = await predictFairRent({
@@ -541,54 +668,31 @@ router.post('/:id/submit', authenticate, requireRole('owner'), async (req, res) 
   });
   saveRentEstimate(prop.id, rentResult, { submitted: true });
 
-  const ownerProfile = db.prepare(`SELECT ekyc_status FROM owner_profiles WHERE user_id = ?`).get(prop.owner_id) as any;
-  const ownership = db
-    .prepare(`SELECT status FROM ownership_verifications WHERE property_id = ? ORDER BY submitted_at DESC LIMIT 1`)
-    .get(prop.id) as any;
-
-  let nextStatus = 'pending_verification';
-  if (dupResult && (dupResult.status === 'possible_duplicate' || dupResult.status === 'confirmed_duplicate')) {
-    nextStatus = 'pending_duplicate_review';
-  } else if (ownerProfile?.ekyc_status === 'approved' && ownership?.status === 'approved') {
-    nextStatus = 'published';
-  }
-
+  const nextStatus = 'PENDING_VERIFICATION';
   db.prepare(`
     UPDATE properties SET status = ?, last_confirmed_at = datetime('now'), version = version + 1, updated_at = datetime('now')
     WHERE id = ?
   `).run(nextStatus, prop.id);
-
-  if (nextStatus === 'published') {
-    ensureQrForProperty(prop.id);
-  }
+  ensureVerificationRecord(prop.id, prop.owner_id, 'PENDING_VERIFICATION');
 
   const trust = calculateAndSaveTrustScore(prop.id, 'listing_submitted');
-
   createNotification(
     req.user!.sub,
-    nextStatus === 'published'
-      ? 'Listing Published!'
-      : nextStatus === 'pending_duplicate_review'
-        ? 'Duplicate Screening Flagged'
-        : 'Listing Submitted for Verification',
-    nextStatus === 'published'
-      ? `Your listing "${prop.title}" is now live with a verified QR code.`
-      : nextStatus === 'pending_duplicate_review'
-        ? `"${prop.title}" matched an existing listing (${Math.round((dupResult?.score || 0) * 100)}% similarity). An admin will review it shortly.`
-        : `"${prop.title}" is in the admin verification queue.`,
-    nextStatus === 'published' ? 'success' : nextStatus === 'pending_duplicate_review' ? 'warning' : 'info',
-    `/owner/dashboard`
+    'Listing Submitted for Administrator Review',
+    `"${prop.title}" will only become public after an administrator approves it.${dupResult?.status === 'possible_duplicate' || dupResult?.status === 'confirmed_duplicate' ? ' Duplicate screening flagged this listing for extra review.' : ''}`,
+    'info',
+    '/owner/dashboard'
   );
-
   return ok(res, {
     status: nextStatus,
+    message: 'Submitted for admin verification. Only an administrator can approve this listing.',
     duplicate_check: dupResult,
     rent_estimate: rentResult,
     trust,
   });
 });
 
-// POST /api/v1/properties/:id/availability (Owner confirms still_available | rented | unpublish)
+// POST /api/v1/properties/:id/availability — never re-approves an unapproved listing.
 router.post('/:id/availability', authenticate, requireRole('owner'), (req, res) => {
   const schema = z.object({
     response: z.enum(['still_available', 'rented', 'unpublish']),
@@ -600,13 +704,16 @@ router.post('/:id/availability', authenticate, requireRole('owner'), (req, res) 
   const db = getDb();
   const prop = db.prepare(`SELECT * FROM properties WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`).get(req.params.id, req.user!.sub) as any;
   if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  if (parsed.data.response === 'still_available' && !isPublicStatus(prop.status)) {
+    return fail(res, 409, 'NOT_APPROVED', 'Only admin-approved listings can be confirmed as available');
+  }
 
   const nextStatus =
     parsed.data.response === 'still_available'
-      ? 'published'
+      ? 'APPROVED'
       : parsed.data.response === 'rented'
-        ? 'rented'
-        : 'unpublished';
+        ? 'RENTED'
+        : 'UNPUBLISHED';
 
   db.prepare(`
     INSERT INTO availability_checks (id, property_id, owner_id, response, due_at, responded_at, notes)
@@ -625,6 +732,10 @@ router.post('/:id/availability', authenticate, requireRole('owner'), (req, res) 
 // GET /api/v1/properties/:id/trust-score
 router.get('/:id/trust-score', (req, res) => {
   const db = getDb();
+  const prop = db.prepare(`SELECT owner_id, status, deleted_at FROM properties WHERE id = ?`).get(req.params.id) as any;
+  if (!prop || (prop.status !== 'APPROVED' && (!req.user || (req.user.role !== 'admin' && req.user.sub !== prop.owner_id)))) {
+    return fail(res, 404, 'NOT_FOUND', 'Trust score not found');
+  }
   const trust = db.prepare(`SELECT * FROM trust_scores WHERE property_id = ?`).get(req.params.id) as any;
   if (!trust) return fail(res, 404, 'NOT_FOUND', 'Trust score not found');
   const history = db.prepare(`SELECT id, score, trigger_event, created_at FROM trust_score_history WHERE property_id = ? ORDER BY created_at DESC LIMIT 15`).all(req.params.id);
@@ -641,6 +752,10 @@ router.get('/:id/trust-score', (req, res) => {
 // GET /api/v1/properties/:id/rent-estimate
 router.get('/:id/rent-estimate', (req, res) => {
   const db = getDb();
+  const prop = db.prepare(`SELECT owner_id, status FROM properties WHERE id = ?`).get(req.params.id) as any;
+  if (!prop || (prop.status !== 'APPROVED' && (!req.user || (req.user.role !== 'admin' && req.user.sub !== prop.owner_id)))) {
+    return fail(res, 404, 'NOT_FOUND', 'Rent estimate not found');
+  }
   const est = db.prepare(`SELECT * FROM rent_estimates WHERE property_id = ? ORDER BY created_at DESC LIMIT 1`).get(req.params.id) as any;
   if (!est) return fail(res, 404, 'NOT_FOUND', 'Rent estimate not found');
   return ok(res, est);
@@ -649,8 +764,14 @@ router.get('/:id/rent-estimate', (req, res) => {
 // GET /api/v1/properties/:id/qr (PNG or SVG)
 router.get('/:id/qr', optionalAuth, async (req, res) => {
   const db = getDb();
-  const prop = db.prepare(`SELECT id, title, public_token, status FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
+  const prop = db.prepare(`SELECT id, title, public_token, status, owner_id FROM properties WHERE id = ? AND deleted_at IS NULL`).get(req.params.id) as any;
   if (!prop) return fail(res, 404, 'NOT_FOUND', 'Property not found');
+  if (!isPublicStatus(prop.status) && (!req.user || (req.user.role !== 'admin' && req.user.sub !== prop.owner_id))) {
+    return fail(res, 403, 'NOT_APPROVED', 'QR codes are available only for approved listings');
+  }
+  if (!isPublicStatus(prop.status)) {
+    return fail(res, 403, 'NOT_APPROVED', 'QR codes are generated after administrator approval');
+  }
 
   const qr = ensureQrForProperty(prop.id);
   const format = String(req.query.format || 'json').toLowerCase();

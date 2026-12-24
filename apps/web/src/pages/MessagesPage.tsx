@@ -117,7 +117,7 @@ export default function MessagesPage() {
                     <div className="flex items-center justify-between gap-2">
                       <p className="text-sm font-bold text-slate-900 truncate flex items-center gap-1">
                         {otherName}
-                        {t.tenant_id === user.id && t.owner_ekyc_status === 'approved' && (
+                        {t.tenant_id === user.id && t.owner_kyc_status === 'VERIFIED' && (
                           <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                         )}
                       </p>

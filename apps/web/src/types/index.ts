@@ -1,5 +1,23 @@
 export type UserRole = 'owner' | 'tenant' | 'admin';
 
+export type KycStatus =
+  | 'NOT_SUBMITTED'
+  | 'PENDING'
+  | 'UNDER_REVIEW'
+  | 'VERIFIED'
+  | 'REJECTED'
+  | 'RESUBMISSION_REQUIRED';
+
+export type PropertyStatus =
+  | 'DRAFT'
+  | 'PENDING_VERIFICATION'
+  | 'UNDER_REVIEW'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'SUSPENDED'
+  | 'RENTED'
+  | 'UNPUBLISHED';
+
 export type PropertyType = 'house' | 'apartment' | 'villa' | 'studio' | 'hostel' | 'pg' | 'lease';
 
 export interface User {
@@ -10,10 +28,17 @@ export interface User {
   mobile: string | null;
   status: 'active' | 'suspended';
   avatar_url?: string | null;
+  email_verified?: boolean;
+  mobile_verified?: boolean;
+  mfa_enabled?: boolean;
+  kyc_status?: KycStatus | null;
   profile?: {
-    ekyc_status?: 'pending' | 'under_review' | 'approved' | 'rejected';
-    ekyc_ref_id?: string | null;
+    kyc_status?: KycStatus;
+    kyc_provider_ref?: string | null;
+    kyc_reviewed_at?: string | null;
+    kyc_verification_method?: string | null;
     rejection_reason?: string | null;
+    legal_name?: string | null;
     company_name?: string | null;
     bio?: string | null;
     response_rate?: number;
@@ -70,7 +95,7 @@ export interface Property {
   lat: number;
   lng: number;
   available_from: string;
-  status: string;
+  status: PropertyStatus | string;
   version: number;
   last_confirmed_at?: string | null;
   public_token?: string | null;
@@ -115,11 +140,11 @@ export interface Property {
   } | null;
   owner_name?: string;
   owner_verified?: boolean;
-  owner_ekyc_status?: string;
+  owner_kyc_status?: KycStatus | string;
   owner?: {
     id: string;
     name: string;
-    ekyc_status: string;
+    kyc_status: KycStatus | string;
     verified: boolean;
     company_name?: string | null;
     bio?: string | null;
